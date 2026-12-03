@@ -1,6 +1,6 @@
 # File Records Keeping
 
-Updatable, offline-first file tracking system for CCO Office, Accra - Ghana.
+Updatable, offline-first file tracking system.
 
 ## Features v2.2.7
 - ✅ Enter key support for login and all modals
