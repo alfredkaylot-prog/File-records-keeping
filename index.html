@@ -1,60 +1,12 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CCO File Register V3 — GitHub Ready</title>
-<style>
-:root{--navy:#0F2340;--gold:#FCD116;--orange:#F97316;--line:#E5E7EB;--muted:#6B7280;--ink:#1F2937}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:#fff;color:var(--ink)}
-header{position:sticky;top:0;z-index:50;background:var(--navy);color:#fff;padding:14px 18px;border-bottom:3px solid var(--gold);display:flex;align-items:center;gap:14px}
-header h1{margin:0;font-size:22px}header small{color:#CBD5E1;letter-spacing:.12em;font-size:11px}
-header .sp{flex:1}header button{background:var(--orange);color:#fff;border:0;border-radius:6px;padding:9px 14px;font-weight:700;cursor:pointer}
-main{display:flex;align-items:flex-start;gap:14px;padding:14px;max-width:1400px;margin:0 auto}
-.list{flex:1;min-width:0;background:#F1F5F9;border:1px solid var(--line);border-radius:6px;overflow:hidden}
-.search{position:sticky;top:64px;z-index:20;background:#fff;padding:12px;border-bottom:1px solid var(--line)}
-.search input{width:100%;padding:10px;border:1px solid var(--line);border-radius:6px}
-.pills{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}.pills button{border:1px solid var(--line);background:#fff;padding:6px 10px;border-radius:999px;cursor:pointer;font-weight:600}.pills button.on{background:var(--navy);color:#fff}
-.row{width:100%;text-align:left;background:#fff;border:0;border-bottom:1px solid #EEF2F7;padding:12px 14px;cursor:pointer;border-left:4px solid #16A34A}.row.away{border-left-color:var(--orange)}.row.sel{border-left-color:var(--gold);background:#E8EEF6}
-.row b{color:var(--navy);font-family:monospace}.row .t{font-weight:700}.row .m{color:var(--muted);font-size:12px}.badge{float:right;font-size:11px;font-weight:800;padding:3px 7px;border-radius:999px}.in{background:#DCFCE7;color:#166534}.with{background:#FFEDD5;color:#C2410C}
-.details{flex:1.6;min-width:0;position:sticky;top:76px;align-self:flex-start;max-height:calc(100vh - 88px);overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:6px}
-.dhead{position:sticky;top:0;z-index:10;background:#fff;padding:16px;border-bottom:1px solid var(--line)}
-.dhead h2{margin:0;color:var(--navy);font-size:26px}.gold{width:56px;height:3px;background:var(--gold);margin-top:8px}
-.btn{background:var(--orange);color:#fff;border:0;border-radius:6px;padding:10px 14px;font-weight:800;cursor:pointer}.btn2{background:var(--navy);color:#fff;border:0;border-radius:6px;padding:10px 14px;font-weight:700;cursor:pointer}
-.grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;padding:14px}.grid div{border-bottom:1px solid #F3F4F6;padding-bottom:8px}.grid label{font-size:11px;color:var(--muted);text-transform:uppercase;font-weight:800}.grid p{margin:4px 0 0;font-weight:700;color:var(--navy)}
-table{width:100%;border-collapse:collapse;font-size:13px}th{background:#F7F9FC;text-align:left;padding:8px}td{padding:8px;border-top:1px solid #EEF2F7;vertical-align:top}
-.cards{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;padding:14px}.card{border:1px solid var(--line);border-top:4px solid var(--gold);border-radius:6px;padding:12px}.card b{font-size:26px;color:var(--navy)}
-input,select,textarea{width:100%;padding:9px;border:1px solid var(--line);border-radius:6px;margin:4px 0 10px}label{font-size:12px;font-weight:700;color:var(--muted)}
-.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;align-items:flex-start;justify-content:center;padding:20px;overflow:auto}.modal.open{display:flex}.box{background:#fff;border-radius:8px;padding:18px;width:100%;max-width:620px}
-@media(max-width:1024px){main{flex-direction:column}.details{position:static;max-height:none}.search{top:64px}}
-</style></head><body>
-<header><div><h1>CCO File Register</h1><small>CONTRACT CONTROL OFFICE • GITHUB READY • OFFLINE-FIRST</small></div><div class="sp"></div><button onclick="openCreate()">+ New Document</button> <button onclick="exportJSON()" style="background:#fff;color:var(--navy)">Export</button> <button onclick="document.getElementById('file').click()" style="background:#fff;color:var(--navy)">Import</button><input type="file" id="file" hidden accept=".json" onchange="importJSON(event)"></header>
-<main>
-<section class="list"><div class="search"><input id="q" placeholder="Search by Ref, title or party..." oninput="render()"><div class="pills"><button id="pAll" class="on" onclick="setF('all')">All</button><button id="pIn" onclick="setF('in')">In Office</button><button id="pWith" onclick="setF('with')">With Counterparty</button><span style="margin-left:auto;font-size:12px;color:#6B7280" id="count"></span></div></div><div id="rows"></div><div style="padding:10px;font-size:12px;color:#6B7280"><span id="foot"></span> • Data saved in this browser (localStorage). Use Export for backup / Drive.</div></section>
-<section class="details"><div class="dhead" id="dhead"></div><div id="dbody"></div></section>
-</main>
-<div class="modal" id="modal"><div class="box"><h3 id="mtitle">New Document</h3><div id="mbody"></div><div style="display:flex;gap:8px"><button class="btn" onclick="saveModal()">Save</button><button class="btn2" onclick="closeModal()">Cancel</button></div></div></div>
-<script>
-const KEY='cco_v3_github';let S=JSON.parse(localStorage.getItem(KEY)||'null')||{docs:[],filter:'all',sel:null};
-if(!S.docs.length){S.docs=[
-{id:'1',ref:'CCO/2026/0136',title:'Variation Order North Wing Extension',cat:'Variation / Change Control',date:'2026-05-12',party:'Al Noor Construction LLC',holder:'Al Noor Construction LLC',moves:[{date:'2026-05-12',from:'Project Team',to:'CCO Registry',action:'Received',remarks:'Variation Order submitted for registration.'},{date:'2026-05-12',from:'CCO Registry',to:'Legal Review',action:'Sent Out',remarks:'Sent for legal review and comment.'},{date:'2026-05-12',from:'Legal Review',to:'CCO Registry',action:'Returned',remarks:'Reviewed — no comments. Returned to Registry.'},{date:'2026-05-13',from:'Procurement',to:'CCO Registry',action:'Submitted',remarks:'Procurement endorsement received.'},{date:'2026-05-14',from:'CCO Registry',to:'Al Noor Construction LLC',action:'Sent Out',remarks:'Issued to Counterparty for signature.'}]},
-{id:'2',ref:'CCO/2026/0135',title:'Contract for MEP Works — Phase 2',cat:'Contract',date:'2026-05-11',party:'Al Futtaim Engineering',holder:'CCO Registry',moves:[{date:'2026-05-11',from:'Al Futtaim Engineering',to:'CCO Registry',action:'Received',remarks:'Contract received.'}]}];save();}
-function save(){localStorage.setItem(KEY,JSON.stringify(S))}
-function setF(f){S.filter=f;save();render()}
-function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
-function filtered(){let q=(document.getElementById('q').value||'').toLowerCase();return S.docs.filter(d=>{if(S.filter==='in'&&d.holder!=='CCO Registry')return false;if(S.filter==='with'&&d.holder==='CCO Registry')return false;return (d.ref+' '+d.title+' '+d.party).toLowerCase().includes(q)})}
-function render(){let list=filtered();document.getElementById('count').textContent=list.length+' files';document.getElementById('foot').textContent=S.docs.filter(d=>d.holder==='CCO Registry').length+' In Office • '+S.docs.filter(d=>d.holder!=='CCO Registry').length+' With Counterparty';
-document.getElementById('rows').innerHTML=list.map(d=>`<button class="row ${d.holder==='CCO Registry'?'':'away'} ${S.sel===d.id?'sel':''}" onclick="select('${d.id}')"><span class="badge ${d.holder==='CCO Registry'?'in':'with'}">${d.holder==='CCO Registry'?'IN OFFICE':'WITH '+esc(d.holder)}</span><b>${esc(d.ref)}</b><div class="t">${esc(d.title)}</div><div class="m">${esc(d.party)} • ${esc(d.date)}</div></button>`).join('')||'<p style="padding:16px">No entries match.</p>';
-let sel=S.docs.find(d=>d.id===S.sel);
-if(!sel){document.getElementById('dhead').innerHTML=`<h2>Overview</h2><p style="color:#6B7280;margin:4px 0 0">CCO Registry Summary</p><span class="badge" style="background:#EEF2F7;color:#0F2340">NO ENTRY SELECTED</span>`;
-document.getElementById('dbody').innerHTML=`<div class="cards"><div class="card"><label>Total Files</label><br><b>${S.docs.length}</b></div><div class="card" style="border-top-color:#0F2340"><label>In Office</label><br><b>${S.docs.filter(d=>d.holder==='CCO Registry').length}</b></div><div class="card" style="border-top-color:#F97316"><label>With Counterparty</label><br><b>${S.docs.filter(d=>d.holder!=='CCO Registry').length}</b></div></div><div style="padding:0 14px"><h3>Recent Movements</h3><table><tr><th>Date</th><th>From</th><th>To</th><th>Action Taken</th></tr>${S.docs.flatMap(d=>d.moves.map(m=>({...m,ref:d.ref}))).slice(-5).reverse().map(m=>`<tr><td>${esc(m.date)}</td><td>${esc(m.from)}</td><td>${esc(m.to)}</td><td>${esc(m.action)}</td></tr>`).join('')}</table><div style="display:flex;gap:8px;margin:14px 0"><button class="btn2" onclick="openCreate()">New Document</button><button class="btn2" onclick="document.getElementById('file').click()">Import</button></div><p style="color:#6B7280">Select an entry on the left to view full details, actions and history.</p></div>`;return;}
-let atHub=sel.holder==='CCO Registry';
-document.getElementById('dhead').innerHTML=`<p style="font-size:11px;color:#B99700;font-weight:800;letter-spacing:.15em">REF</p><h2>${esc(sel.ref)}</h2><h3 style="margin:6px 0;color:#0F2340">${esc(sel.title)}</h3><div class="gold"></div><div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap"><span class="badge ${atHub?'in':'with'}">${atHub?'In Office — CCO Registry':'With Counterparty - '+esc(sel.holder)}</span><button class="btn" onclick="openMove()">${atHub?'Send Out':'Receive Back'}</button><button class="btn2" onclick="clearSel()">Back to Overview</button></div>`;
-document.getElementById('dbody').innerHTML=`<div class="grid"><div><label>Ref</label><p>${esc(sel.ref)}</p></div><div><label>Title</label><p>${esc(sel.title)}</p></div><div><label>Category</label><p>${esc(sel.cat)}</p></div><div><label>Date</label><p>${esc(sel.date)}</p></div><div><label>Other Party</label><p>${esc(sel.party)}</p></div><div><label>Current Location</label><p>${atHub?'In Office — CCO Registry':'With Counterparty — '+esc(sel.holder)}</p></div></div><div style="padding:0 14px 14px"><h3>Movement History — ${sel.moves.length} entries • Oldest first</h3><table><tr><th>Date</th><th>From</th><th>→</th><th>To</th><th>Action Taken</th><th>Remarks</th></tr>${sel.moves.map(m=>`<tr><td>${esc(m.date)}</td><td>${esc(m.from)}</td><td>→</td><td>${esc(m.to)}</td><td>${esc(m.action)}</td><td>${esc(m.remarks||'—')}</td></tr>`).join('')}</table></div>`;}
-function select(id){S.sel=id;save();render();if(window.innerWidth<1024)document.querySelector('.details').scrollIntoView({behavior:'smooth'})}
-function clearSel(){S.sel=null;save();render()}
-let mode='create';
-function openCreate(){mode='create';document.getElementById('mtitle').textContent='New Document';let n=136+S.docs.length;document.getElementById('mbody').innerHTML=`<label>Ref (auto)</label><input id="fRef" value="CCO/2026/${String(n).padStart(4,'0')}"><label>Title</label><input id="fTitle"><label>Category</label><input id="fCat" value="Correspondence"><label>Date</label><input id="fDate" type="date" value="${new Date().toISOString().slice(0,10)}"><label>Other Party</label><input id="fParty"><label>Created at / Received from</label><select id="fOrigin"><option>Received from outside</option><option>Created at CCO Registry</option></select><label>Action Taken / Remarks</label><input id="fRem">`;document.getElementById('modal').classList.add('open')}
-function openMove(){mode='move';let sel=S.docs.find(d=>d.id===S.sel);let atHub=sel.holder==='CCO Registry';document.getElementById('mtitle').textContent=atHub?'Send Out':'Receive Back';document.getElementById('mbody').innerHTML=`<label>Other Party / Destination</label><input id="fParty" value="${atHub?'':esc(sel.holder)}"><label>Date</label><input id="fDate" type="date" value="${new Date().toISOString().slice(0,10)}"><label>Action Taken</label><input id="fAction" value="${atHub?'Sent Out':'Received Back'}"><label>Remarks</label><input id="fRem">`;document.getElementById('modal').classList.add('open')}
-function closeModal(){document.getElementById('modal').classList.remove('open')}
-function saveModal(){if(mode==='create'){let d={id:String(Date.now()),ref:document.getElementById('fRef').value,title:document.getElementById('fTitle').value,cat:document.getElementById('fCat').value,date:document.getElementById('fDate').value,party:document.getElementById('fParty').value,holder:'CCO Registry',moves:[]};let org=document.getElementById('fOrigin').value;if(org.includes('Received')){d.moves.push({date:d.date,from:d.party,to:'CCO Registry',action:'Received',remarks:document.getElementById('fRem').value})}else{d.moves.push({date:d.date,from:'CCO Registry',to:'CCO Registry',action:'Created',remarks:document.getElementById('fRem').value});d.moves[0].to='CCO Registry';d.moves[0].from='CCO Registry';}S.docs.unshift(d);S.sel=d.id}else{let sel=S.docs.find(d=>d.id===S.sel);let atHub=sel.holder==='CCO Registry';let party=document.getElementById('fParty').value||sel.party;let mv={date:document.getElementById('fDate').value,from:atHub?'CCO Registry':sel.holder,to:atHub?party:'CCO Registry',action:document.getElementById('fAction').value,remarks:document.getElementById('fRem').value};sel.moves.push(mv);sel.holder=atHub?party:'CCO Registry';if(atHub)sel.party=party;}save();closeModal();render()}
-function exportJSON(){let b=new Blob([JSON.stringify(S,null,2)],{type:'application/json'});let a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='cco-v3-github-backup.json';a.click()}
-function importJSON(e){let r=new FileReader();r.onload=()=>{try{let j=JSON.parse(r.result);if(j.docs){S=j;save();render();alert('Imported '+j.docs.length+' documents')}}catch(err){alert('Import failed')}};r.readAsText(e.target.files[0])}
-render();
-</script></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CCO File Register</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
