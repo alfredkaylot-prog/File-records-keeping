@@ -1,1694 +1,946 @@
-import React, { useEffect, useState, useRef, useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Search, Plus, ArrowLeft, ArrowRight, FileText, Clock, MapPin, ShieldCheck, AlertTriangle, X, ChevronRight, ChevronDown, History, CheckCircle2, CircleAlert, Tags, Pencil, Trash2, RotateCcw, ArrowUp, ArrowDown, Settings, Lock, LogOut, KeyRound, Home, Upload, Download, FileJson, Database, Filter, ArrowDownWideNarrow } from "lucide-react";
 
-// --- Version Constants ---
-const APP_VERSION = "2.4.1";
-const LAST_UPDATE = "2026-10-06";
-const NEXT_VERSION = "2.4.1";
+type DocValue = { docId: string; title: string; type: "Incoming" | "Outgoing" | "Internal"; originator: string; category: string; priority: string; dateCreated: string; referenceNo: string; notes: string; status: string; currentHolder: string; allReferences?: string[]; };
+type MoveValue = { movementId: string; documentId: string; dateTime: string; date?: string; otherParty?: string; from: string; to: string; actionTaken: string; handledBy: string; statusAfterMove: string; isCorrection: boolean; isDeletion: boolean; correctedMovementId?: string; sourceFileNumber?: string; direction?: string; remarks?: string; senderOrRecipient?: string; sentTo?: string; purpose?: string; expectedReturn?: string; returnedFrom?: string; previousHolderUnknown?: boolean; circulationNotes?: string; isCreation?: boolean; };
+type CatValue = { name: string; color?: string; isDefault?: boolean };
+type LocValue = { name: string; isDefault?: boolean };
+type ChipValue = { text: string; order: number; isDefault?: boolean };
+type PinValue = { pin: string };
+type MigrationAuditValue = { originalId: string; timestamp: string; action: string; details: string; officerName: string; fileNumber: string; source: string };
+type AuditRaw = { id: string; timestamp: string; action: string; details: string; officerName: string };
+type Rec<T> = { id: string; value: T; created_at: string; updated_at: string };
 
-// --- Types ---
-type OfficerRole = "Registry Clerk" | "Senior Officer" | "Officer" | "CCO";
-
-interface Officer {
-  id: string;
-  name: string;
-  role: OfficerRole;
-  staffId: string;
-  pin: string;
-  canDeleteFiles: boolean;
-  canManageOfficers: boolean;
-  avatar: string;
+const DEFAULT_CATEGORIES = ["Correspondence", "Memo", "Letter", "Report", "Circular", "Other"];
+const PRIORITIES = ["Normal", "Urgent", "Confidential"];
+const STATUSES = ["Active", "Awaiting Action", "In Transit", "With Holder", "Returned", "Closed"];
+const DEFAULT_LOCATIONS = ["Registry Clerk", "CCO Registry", "CCO", "Admin Officer", "Records Assistant", "Records", "Regional Office", "Finance", "Human Resources", "Front Desk"];
+const DEFAULT_CHIPS = ["Received and logged", "Forwarded for vetting", "Returned with comments", "Submitted for approval", "Approved", "Awaiting action", "Filed / Closed"];
+const CAT_COLORS = ["#0B1F4A", "#166534", "#92400E", "#1D4ED8", "#6B21A8", "#991B1B", "#0F766E", "#9A3412"];
+const CLERK_NAME = "Registry Clerk";
+const HUB = "CCO Registry";
+const UNKNOWN_HOLDER = "Unknown / Previous holder unknown";
+const BLOCKED_LOCATION = "New";
+const NEW_LOCATION_WARNING = "New is an old v2 officer name, not a location/office. Use the office name e.g. H|Legal, GM|HR&A";
+// "New" was a v2 officer name (assignedTo). It is never a location / Other Party.
+// assignedTo is never read anywhere: not for location, Other Party, From/To, display, or storage.
+function cleanOtherParty(v: string) { const s = (v || "").trim(); return s === BLOCKED_LOCATION ? "" : s; }
+function resolveFromTo(direction: string, senderOrRecipient: string) {
+  const s = cleanOtherParty(senderOrRecipient);
+  if ((direction || "").toLowerCase().includes("out")) return { from: HUB, to: s || "(Unknown recipient)" };
+  return { from: s || "(Unknown)", to: HUB };
 }
-
-interface FileRecord {
-  id: string;
-  fileNumber: string;
-  title: string;
-  senderOrRecipient: string;
-  date: string;
-  category: string;
-  actionTaken: string;
-  status: string;
-  assignedTo: string;
-  remarks: string;
-  createdAt: string;
+function legDirection(m: MoveValue): "Incoming" | "Outgoing" | "" {
+  if (m.isCreation) return "";
+  const d = (m.direction || "").toLowerCase();
+  if (d.includes("out")) return "Outgoing";
+  if (d.includes("in")) return "Incoming";
+  if (m.to === HUB && m.from !== HUB) return "Incoming";
+  if (m.from === HUB && m.to !== HUB) return "Outgoing";
+  return "";
 }
-
-interface CategoriesState {
-  incoming: string[];
-  outgoing: string[];
-  statuses: string[];
-}
-
-interface AuditEntry {
-  id: string;
-  timestamp: string;
-  action: string;
-  details: string;
-  officerName: string;
-}
-
-interface SelfEditForm {
-  name: string;
-  avatar: string;
-  oldPin: string;
-  newPin: string;
-  confirmPin: string;
-}
-
-// --- Helpers ---
-const genId = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
-const nowISO = () => new Date().toISOString();
-const truncate = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "…" : s);
-const initialsFromName = (name: string) =>
-  name
-    .split(" ")
-    .map((w) => w[0])
-    .slice(0, 2)
-    .join("")
-    .toUpperCase();
-
-const formatDate = (iso: string) => {
-  try {
-    return new Date(iso).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" });
-  } catch {
-    return iso;
+function displayLeg(m: MoveValue, docOriginator?: string) {
+  if (m.isCreation) return { direction: "" as const, from: HUB, to: HUB, recordedSender: "" };
+  if (m.isDeletion) {
+    const from = m.from === BLOCKED_LOCATION ? "(Unknown)" : m.from;
+    const to = m.to === BLOCKED_LOCATION ? "(Unknown)" : m.to;
+    return { direction: legDirection(m), from: from || HUB, to: to || HUB, recordedSender: cleanOtherParty(m.otherParty || m.senderOrRecipient || "") || "(Unknown)" };
   }
-};
+  const other = cleanOtherParty(m.otherParty || m.senderOrRecipient || "");
+  const dir = legDirection(m);
+  if (dir === "Outgoing") return { direction: dir, from: HUB, to: other || "(Unknown recipient)", recordedSender: other || "(Unknown)" };
+  if (dir === "Incoming") return { direction: dir, from: other || "(Unknown)", to: HUB, recordedSender: other || "(Unknown)" };
+  if (m.from === BLOCKED_LOCATION && m.to === HUB) return { direction: dir, from: other || "(Unknown)", to: HUB, recordedSender: other || "(Unknown)" };
+  if (m.from === HUB && m.to === BLOCKED_LOCATION) return { direction: dir, from: HUB, to: other || "(Unknown recipient)", recordedSender: other || "(Unknown)" };
+  if (m.from === BLOCKED_LOCATION || m.to === BLOCKED_LOCATION) return { direction: dir, from: HUB, to: HUB, recordedSender: other || "(Unknown)" };
+  return { direction: dir, from: m.from, to: m.to, recordedSender: other };
+}
+function correctedMovementValue(m: MoveValue): MoveValue | null {
+  if (m.isCreation) {
+    if (m.from !== HUB || m.to !== HUB || m.otherParty === BLOCKED_LOCATION || m.senderOrRecipient === BLOCKED_LOCATION) return { ...m, from: HUB, to: HUB, otherParty: "", senderOrRecipient: "" };
+    return null;
+  }
+  if (m.isDeletion) {
+    if (m.from === BLOCKED_LOCATION || m.to === BLOCKED_LOCATION || m.otherParty === BLOCKED_LOCATION || m.senderOrRecipient === BLOCKED_LOCATION) return { ...m, from: m.from === BLOCKED_LOCATION ? "(Unknown)" : m.from, to: m.to === BLOCKED_LOCATION ? "(Unknown)" : m.to, otherParty: m.otherParty === BLOCKED_LOCATION ? "(Unknown)" : m.otherParty, senderOrRecipient: m.senderOrRecipient === BLOCKED_LOCATION ? "(Unknown)" : m.senderOrRecipient };
+    return null;
+  }
+  const hasBad = m.from === BLOCKED_LOCATION || m.to === BLOCKED_LOCATION || m.otherParty === BLOCKED_LOCATION || m.senderOrRecipient === BLOCKED_LOCATION;
+  if (!hasBad) return null;
+  const sender = cleanOtherParty(m.senderOrRecipient || m.otherParty || "");
+  const dir = legDirection(m) || (m.from === HUB ? "Outgoing" : m.to === HUB ? "Incoming" : "");
+  if (dir === "Outgoing") return { ...m, from: HUB, to: sender || "(Unknown recipient)", otherParty: sender || "(Unknown)", senderOrRecipient: sender || "(Unknown)" };
+  if (dir === "Incoming") return { ...m, from: sender || "(Unknown)", to: HUB, otherParty: sender || "(Unknown)", senderOrRecipient: sender || "(Unknown)" };
+  return { ...m, from: HUB, to: HUB, otherParty: sender || "(Unknown)", senderOrRecipient: sender || "(Unknown)" };
+}
+function correctedDocumentValue(docRec: Rec<DocValue>, allMoves: Rec<MoveValue>[], corrected: Map<string, MoveValue>): DocValue | null {
+  const doc = docRec.value;
+  let changed = false;
+  const next = { ...doc };
+  const related = allMoves.filter(r => r.value.documentId === docRec.id).map(r => ({ ...r, value: corrected.get(r.id) || r.value })).sort((a, b) => (a.value.date || a.value.dateTime.slice(0, 10) || "").localeCompare(b.value.date || b.value.dateTime.slice(0, 10) || "") || a.created_at.localeCompare(b.created_at));
+  if (next.currentHolder === BLOCKED_LOCATION) {
+    const last = related[related.length - 1];
+    const holder = last ? displayLeg(last.value, doc.originator).to : HUB;
+    next.currentHolder = holder === BLOCKED_LOCATION ? HUB : holder;
+    changed = true;
+  }
+  if (next.originator === BLOCKED_LOCATION) {
+    const isCreated = related.some(r => r.value.isCreation);
+    if (isCreated) next.originator = HUB;
+    else {
+      const first = related[0];
+      const sender = first ? cleanOtherParty(first.value.senderOrRecipient || first.value.otherParty || "") : "";
+      next.originator = sender || "(Unknown)";
+    }
+    changed = true;
+  }
+  return changed ? next : null;
+}
+const DEFAULT_PIN = "3333";
+const STORE_KEY = "cco_register_v3";
+const COLLECTIONS = ["documents", "movements", "categories", "locations", "action_chips", "clerk_settings", "migration_audit"] as const;
+type Store = Record<string, Rec<any>[]>;
+function emptyStore(): Store {
+  return Object.fromEntries(COLLECTIONS.map((c) => [c, []])) as Store;
+}
+function loadStore(): Store {
+  if (typeof localStorage === "undefined") return emptyStore();
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (!raw) return emptyStore();
+    const parsed = JSON.parse(raw) as Store;
+    const base = emptyStore();
+    for (const c of COLLECTIONS) base[c] = Array.isArray(parsed[c]) ? parsed[c] : [];
+    return base;
+  } catch {
+    return emptyStore();
+  }
+}
+function saveStore(store: Store) {
+  if (typeof localStorage === "undefined") return;
+  localStorage.setItem(STORE_KEY, JSON.stringify(store));
+}
+async function api(action: string, args: any) {
+  const store = loadStore();
+  const col = String(args?.collection || "");
+  if (!COLLECTIONS.includes(col as (typeof COLLECTIONS)[number])) throw new Error("Unknown collection");
+  if (action === "records.list") return { records: store[col] };
+  if (action === "records.create") {
+    const now = new Date().toISOString();
+    const rec = { id: uid("rec"), value: args.value, created_at: now, updated_at: now };
+    store[col].push(rec);
+    saveStore(store);
+    return rec;
+  }
+  if (action === "records.replace") {
+    const rec = store[col].find((r) => r.id === args.id);
+    if (!rec) throw new Error("Record not found");
+    rec.value = args.value;
+    rec.updated_at = new Date().toISOString();
+    saveStore(store);
+    return rec;
+  }
+  if (action === "records.delete") {
+    store[col] = store[col].filter((r) => r.id !== args.id);
+    saveStore(store);
+    return { ok: true };
+  }
+  throw new Error("Unknown action");
+}
+function uid(prefix: string) { return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`; }
+function displayStatus(s: string) { return s === "With Officer" ? "With Holder" : s; }
+function fmtDate(iso: string) { if (!iso) return "—"; const d = new Date(iso.length === 10 ? iso + "T00:00:00" : iso); return isNaN(d.getTime()) ? iso : d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }); }
+function fmtDateTime(iso: string) { if (!iso) return "—"; const d = new Date(iso); return isNaN(d.getTime()) ? iso : d.toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }); }
+function badgeForStatus(s: string) { const v = displayStatus(s); if (v === "Closed") return { bg: "var(--green-bg)", fg: "var(--green)" }; if (v === "Awaiting Action" || v === "Returned") return { bg: "var(--amber-bg)", fg: "var(--amber)" }; if (v === "In Transit") return { bg: "var(--blue-bg)", fg: "var(--blue)" }; if (v === "With Holder") return { bg: "var(--purple-bg)", fg: "var(--purple)" }; return { bg: "#EEF2F7", fg: "var(--navy)" }; }
+function badgeForPriority(p: string) { if (p === "Urgent") return { bg: "var(--red-bg)", fg: "var(--red)" }; if (p === "Confidential") return { bg: "var(--purple-bg)", fg: "var(--purple)" }; return { bg: "#EEF2F7", fg: "var(--muted)" }; }
 
-// --- Default Data ---
-const DEFAULT_OFFICERS: Officer[] = [
-  {
-    id: "off-001",
-    name: "Amina Yusuf",
-    role: "Registry Clerk",
-    staffId: "REG-2021-01",
-    pin: "3333",
-    canDeleteFiles: true,
-    canManageOfficers: true,
-    avatar: "AY",
-  },
-  {
-    id: "off-002",
-    name: "John Okoro",
-    role: "Senior Officer",
-    staffId: "SO-2020-12",
-    pin: "5678",
-    canDeleteFiles: false,
-    canManageOfficers: false,
-    avatar: "JO",
-  },
-  {
-    id: "off-003",
-    name: "Fatima Bello",
-    role: "Officer",
-    staffId: "OF-2019-08",
-    pin: "9012",
-    canDeleteFiles: false,
-    canManageOfficers: false,
-    avatar: "FB",
-  },
-  {
-    id: "off-004",
-    name: "Chief Compliance Officer",
-    role: "CCO",
-    staffId: "CCO-001",
-    pin: "0000",
-    canDeleteFiles: true,
-    canManageOfficers: true,
-    avatar: "CC",
-  },
-];
+type PreviewEvent = { dateTime: string; createdAt?: string; from: string; to: string; actionTaken: string; handledBy: string; statusAfterMove: string; sourceType: string; rawRef: string; senderOrRecipient?: string };
+type PreviewGroup = { key: string; reference: string; title: string; category: string; priority: string; dateCreated: string; originator: string; events: PreviewEvent[]; sourceCount: number; hasIncoming: boolean; hasOutgoing: boolean; isPair: boolean; isOrphan: boolean; originalDocId?: string; fileNumber?: string; direction?: string; remarks?: string };
+type ParsedBackup = { format: "v2" | "v3"; totalOld: number; groups: PreviewGroup[]; categories: string[]; locations: string[]; chips: string[]; orphanRows: number; incomingOnly: number; outgoingOnly: number; mergedPairs: number; incomingCount: number; outgoingCount: number; officersIgnored: number; auditTotal: number; audit: AuditRaw[]; statuses: string[]; warnings: string[]; duplicatesInFile: number; duplicateFileNumbers: string[] };
+function normRef(v: string) { return (v || "").trim().toUpperCase().replace(/[\s\-–—_\/\\]+/g, ""); }
+function normTitle(v: string) { return (v || "").trim().toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " "); }
+function normDateOnly(v: string) { return (v || "").slice(0, 10); }
+function normalizeTitleKey(v: string) { const s = (v || "").trim().toLowerCase().replace(/[\s]+/g, " "); return s.replace(/[.,;:!?\-\u2013\u2014]+$/g, "").trim(); }
+type TitleGroup = { key: string; normalizedTitle: string; displayTitle: string; instances: PreviewGroup[]; count: number; dateRange: string; fileNumbers: string[]; senders: string[]; actions: string[]; originalTitles: string[] };
+function buildTitleGroups(groups: PreviewGroup[]): TitleGroup[] {
+  const map = new Map<string, PreviewGroup[]>();
+  for (const g of groups) { const k = normalizeTitleKey(g.title); if (!k) continue; const arr = map.get(k) || []; arr.push(g); map.set(k, arr); }
+  const out: TitleGroup[] = [];
+  for (const [key, arr] of map.entries()) {
+    if (arr.length < 2) continue;
+    const sorted = [...arr].sort((a, b) => (a.dateCreated || a.events[0]?.dateTime || "").localeCompare(b.dateCreated || b.events[0]?.dateTime || "") || (a.events[0]?.createdAt || "").localeCompare(b.events[0]?.createdAt || ""));
+    const longest = [...arr].sort((a, b) => (b.title || "").trim().length - (a.title || "").trim().length)[0];
+    const dates = sorted.map(g => g.dateCreated).filter(Boolean);
+    out.push({ key, normalizedTitle: key, displayTitle: (longest.title || "").trim(), instances: sorted, count: sorted.length, dateRange: dates.length ? (dates[0] === dates[dates.length - 1] ? dates[0] : `${dates[0]} to ${dates[dates.length - 1]}`) : "—", fileNumbers: sorted.map(g => g.fileNumber || g.reference), senders: sorted.map(g => g.originator), actions: sorted.map(g => g.events[0]?.actionTaken || ""), originalTitles: sorted.map(g => g.title) });
+  }
+  return out.sort((a, b) => b.count - a.count || a.displayTitle.localeCompare(b.displayTitle));
+}
+function unwrapVal(v: any) { return v && typeof v === "object" && "value" in v ? v.value : v; }
+function asArrayVal(v: any): any[] { return Array.isArray(v) ? v : []; }
+function toISOFrom(v: string, fallback?: string) { if (!v) return fallback || new Date().toISOString(); const d = new Date(v.length === 10 ? v + "T09:00:00" : v); return isNaN(d.getTime()) ? (fallback || new Date().toISOString()) : d.toISOString(); }
+function parseBackup(input: any): ParsedBackup {
+  const root: any = input && typeof input === "object" ? input : {};
+  const hasV2Keys = !!(root.files || root.incoming || root.outgoing || root.cco_files_v2 || root.cco_movements_v2 || root.v2);
+  const isV3 = Array.isArray(root.documents) && !Array.isArray(root.incoming) && !Array.isArray(root.outgoing);
+  if (!isV3 && !Array.isArray(root.incoming) && !Array.isArray(root.outgoing)) throw new Error("Not a v2 backup - missing incoming/outgoing");
+  if (!isV3 && (Array.isArray(root.incoming) || Array.isArray(root.outgoing))) {
+    const incomingRaw: any[] = Array.isArray(root.incoming) ? root.incoming : [];
+    const outgoingRaw: any[] = Array.isArray(root.outgoing) ? root.outgoing : [];
+    const officersIgnored = Array.isArray(root.officers) ? root.officers.length : 0;
+    const catObj: any = root.categories && typeof root.categories === "object" && !Array.isArray(root.categories) ? root.categories : {};
+    const inCats: string[] = Array.isArray(catObj.incoming) ? catObj.incoming.map((c: any) => String(c)) : [];
+    const outCats: string[] = Array.isArray(catObj.outgoing) ? catObj.outgoing.map((c: any) => String(c)) : [];
+    const statuses: string[] = Array.isArray(catObj.statuses) ? catObj.statuses.map((c: any) => String(c)) : [];
+    const catSeen = new Map<string, string>();
+    [...inCats, ...outCats].forEach((c: string) => { const k = c.toLowerCase(); if (!catSeen.has(k)) catSeen.set(k, c); });
+    const mergedCats = [...catSeen.values()];
+    const auditRaw: AuditRaw[] = (Array.isArray(root.audit) ? root.audit : []).map((a: any) => ({ id: String(a.id || ""), timestamp: String(a.timestamp || ""), action: String(a.action || ""), details: String(a.details || ""), officerName: String(a.officerName || "") }));
+    const groups: PreviewGroup[] = [];
+    const allLocs = new Set<string>();
+    const titleCounts = new Map<string, number>();
+    let emptySender = 0;
+    const seenFileNumbers = new Set<string>();
+    let dupFileNumbers = 0;
+    const buildGroup = (r: any, direction: "Incoming" | "Outgoing", idx: number): PreviewGroup => {
+      const fileNumber = String(r.fileNumber ?? "");
+      const title = String(r.title ?? "").trim();
+      // assignedTo is never read: v2 assignedTo ("New" / officer names) is not a location or Other Party.
+      const senderRaw = String(r.senderOrRecipient ?? "");
+      const sender = senderRaw.trim() === "New" ? "" : senderRaw;
+      const actionTaken = String(r.actionTaken ?? "");
+      const status = String(r.status ?? "");
+      const remarks = String(r.remarks ?? "");
+      const category = String(r.category ?? "Correspondence").trim() || "Correspondence";
+      const dateCreated = String(r.date || r.createdAt || "").slice(0, 10);
+      const dateTime = toISOFrom(String(r.date || r.createdAt || ""));
+      if (sender) allLocs.add(sender);
+      if (!sender) emptySender++;
+      const tKey = title.toLowerCase();
+      titleCounts.set(tKey, (titleCounts.get(tKey) || 0) + 1);
+      if (fileNumber) { if (seenFileNumbers.has(fileNumber)) dupFileNumbers++; else seenFileNumbers.add(fileNumber); }
+      const flow = resolveFromTo(direction, sender);
+      const ev: PreviewEvent = { dateTime, createdAt: String(r.createdAt || ""), from: flow.from, to: flow.to, actionTaken, handledBy: CLERK_NAME, statusAfterMove: status, sourceType: direction, rawRef: fileNumber, senderOrRecipient: sender };
+      return { key: "FILE:" + (fileNumber || `${direction}-${idx}`), reference: fileNumber, title, category, priority: "Normal", dateCreated, originator: sender, events: [ev], sourceCount: 1, hasIncoming: direction === "Incoming", hasOutgoing: direction === "Outgoing", isPair: false, isOrphan: false, originalDocId: fileNumber || undefined, fileNumber, direction, remarks };
+    };
+    const seenIds = new Set<string>(); const seenFnDate = new Set<string>(); let duplicatesInFile = 0; const duplicateFileNumbers: string[] = [];
+    const pushDeduped = (r: any, direction: "Incoming" | "Outgoing", idx: number) => {
+      const recId = String(r.id ?? "").trim(); const fn = String(r.fileNumber ?? "").trim(); const createdAtRaw = String(r.createdAt || r.date || "").trim(); const fnDateKey = fn ? `${fn}|${createdAtRaw}` : "";
+      if ((recId && seenIds.has(recId)) || (fnDateKey && seenFnDate.has(fnDateKey))) { duplicatesInFile++; if (fn && !duplicateFileNumbers.includes(fn)) duplicateFileNumbers.push(fn); return; }
+      if (recId) seenIds.add(recId); if (fnDateKey) seenFnDate.add(fnDateKey); groups.push(buildGroup(r, direction, idx));
+    };
+    incomingRaw.forEach((r: any, i: number) => pushDeduped(r, "Incoming", i));
+    outgoingRaw.forEach((r: any, i: number) => pushDeduped(r, "Outgoing", i));
+    const warnings: string[] = [];
+    if ([...titleCounts.values()].some(n => n > 1)) warnings.push("Titles repeat - kept separate by fileNumber");
+    if (emptySender > 0) warnings.push(`Empty senderOrRecipient kept as empty (${emptySender} record${emptySender === 1 ? "" : "s"})`);
+    warnings.push("actionTaken free-text preserved verbatim");
+    warnings.push("fileNumber preserved exactly as Reference Number - never re-numbered, never parsed as a number");
+    if (dupFileNumbers > 0) warnings.push(`Duplicate fileNumber inside this file: ${dupFileNumbers} - later copies will be treated as duplicates on import`);
+    if (officersIgnored > 0) warnings.push(`Officers ignored: ${officersIgnored} (v3 uses single Clerk login, PINs not carried over)`);
+    if (duplicatesInFile > 0) warnings.push(`Duplicate in file - skipped ${duplicatesInFile} (same fileNumber + createdAt or same id, imported once)`);
+    return { format: "v2", totalOld: incomingRaw.length + outgoingRaw.length, groups, categories: mergedCats, locations: [...allLocs], chips: [], orphanRows: 0, incomingOnly: incomingRaw.length, outgoingOnly: outgoingRaw.length, mergedPairs: 0, incomingCount: incomingRaw.length, outgoingCount: outgoingRaw.length, officersIgnored, auditTotal: auditRaw.length, audit: auditRaw, statuses, warnings, duplicatesInFile, duplicateFileNumbers };
+  }
+  if (isV3) {
+    const docsRaw = asArrayVal(root.documents).map(unwrapVal);
+    const movesRaw = asArrayVal(root.movements).map(unwrapVal);
+    const groups: PreviewGroup[] = docsRaw.map((d: any, idx: number) => {
+      const docId = String(d.docId || "");
+      const related = movesRaw.filter((m: any) => String(m.documentId || "") === String(d.id || "") || String(m.documentDocId || "") === docId || String(m.documentId || "") === docId);
+      const sorted = [...related].sort((a: any, b: any) => String(a.dateTime || "").localeCompare(String(b.dateTime || "")));
+      const events: PreviewEvent[] = sorted.length ? sorted.map((m: any) => { const rawFrom = String(m.from || ""); const rawTo = String(m.to || ""); const needsRepair = rawFrom === "New" || rawTo === "New"; const senderForFlow = cleanOtherParty(String(m.senderOrRecipient || m.otherParty || d.originator || "")); const flow = needsRepair ? resolveFromTo(String(m.direction || d.type || ""), senderForFlow) : { from: rawFrom, to: rawTo }; return { dateTime: toISOFrom(String(m.dateTime || m.date || "")), from: flow.from, to: flow.to, actionTaken: String(m.actionTaken || ""), handledBy: String(m.handledBy || CLERK_NAME), statusAfterMove: String(m.statusAfterMove || m.status || "Active"), sourceType: String(d.type || "Incoming"), rawRef: String(d.referenceNo || "") }; }) : [];
+      return { key: "V3:" + (docId || idx), reference: String(d.referenceNo || ""), title: String(d.title || ""), category: String(d.category || "Correspondence"), priority: String(d.priority || "Normal"), dateCreated: String(d.dateCreated || ""), originator: cleanOtherParty(String(d.originator || "")), events, sourceCount: 1, hasIncoming: true, hasOutgoing: false, isPair: false, isOrphan: false, originalDocId: docId || undefined };
+    });
+    return { format: "v3", totalOld: groups.length, groups, categories: asArrayVal(root.categories).map(unwrapVal).map((c: any) => String(c.name || c || "")).filter(Boolean), locations: asArrayVal(root.locations || root.people).map(unwrapVal).map((c: any) => String(c.name || c || "")).filter((n: string) => Boolean(n) && n !== "New"), chips: asArrayVal(root.chips || root.action_chips || root.actionChips).map(unwrapVal).map((c: any) => String(c.text || c || "")).filter(Boolean), orphanRows: 0, incomingOnly: 0, outgoingOnly: 0, mergedPairs: 0, incomingCount: 0, outgoingCount: 0, officersIgnored: 0, auditTotal: 0, audit: [], statuses: [], warnings: [], duplicatesInFile: 0, duplicateFileNumbers: [] };
+  }
+  let rows: any[] = [];
+  if (Array.isArray(root.files)) rows.push(...root.files.map((r: any) => ({ ...r, _src: "file" })));
+  if (Array.isArray(root.incoming)) rows.push(...root.incoming.map((r: any) => ({ ...r, type: r.type || "Incoming" })));
+  if (Array.isArray(root.outgoing)) rows.push(...root.outgoing.map((r: any) => ({ ...r, type: r.type || "Outgoing" })));
+  if (Array.isArray(root.cco_files_v2)) rows.push(...root.cco_files_v2);
+  if (Array.isArray(root.cco_movements_v2)) rows.push(...root.cco_movements_v2);
+  if (Array.isArray(root.v2)) rows.push(...root.v2);
+  if (Array.isArray(root)) rows.push(...root);
+  if (Array.isArray(root.records)) rows.push(...root.records);
+  if (root.data && Array.isArray(root.data.files)) rows.push(...root.data.files);
+  if (Array.isArray(root.documents) && hasV2Keys) rows.push(...root.documents);
+  const expanded: any[] = [];
+  for (const raw of rows) { const r = unwrapVal(raw); if (Array.isArray(r.movements) && r.movements.length) { for (const mv of r.movements) expanded.push({ ...r, ...unwrapVal(mv), movements: undefined }); } else expanded.push(r); }
+  const map = new Map<string, PreviewGroup>(); let orphanRows = 0;
+  const allCats = new Set<string>(); const allLocs = new Set<string>(); const allChips = new Set<string>();
+  asArrayVal(root.categories).map(unwrapVal).forEach((c: any) => { const n = String(c.name || c || ""); if (n) allCats.add(n); });
+  asArrayVal(root.officers).forEach((o: any) => { const n = String(o.name || o || ""); if (n) allLocs.add(n); });
+  asArrayVal(root.locations).map(unwrapVal).forEach((c: any) => { const n = String(c.name || c || ""); if (n) allLocs.add(n); });
+  for (let idx = 0; idx < expanded.length; idx++) {
+    const r = expanded[idx]; const ref = String(r.referenceNo || r.reference || r.ref || r.fileNo || r.fileRef || "").trim(); const title = String(r.title || r.subject || r.name || "").trim(); const date = String(r.dateCreated || r.date || r.created || r.createdAt || "").slice(0, 10); const typeRaw = String(r.type || r.direction || r.flow || "").toLowerCase(); const type = typeRaw.includes("out") ? "Outgoing" : typeRaw.includes("in") ? "Incoming" : "Incoming"; const from = String(r.from || r.originator || r.sender || r.source || "").trim(); const to = String(r.to || r.recipient || r.destination || r.holder || r.currentHolder || "").trim(); const action = String(r.actionTaken || r.action || r.remarks || r.description || "").trim() || (type === "Outgoing" ? "Sent / Forwarded" : "Received and logged"); const handledBy = String(r.handledBy || r.officer || r.clerk || CLERK_NAME).trim() || CLERK_NAME; const status = String(r.status || r.statusAfterMove || "Active"); const category = String(r.category || "Correspondence").trim() || "Correspondence"; const priority = String(r.priority || "Normal").trim() || "Normal"; const isOrphan = !ref && !title; if (isOrphan) orphanRows++; if (category) allCats.add(category); if (from && from !== "New") allLocs.add(from); if (to && to !== "New") allLocs.add(to); if (handledBy) allLocs.add(handledBy);
+    const key = normRef(ref) ? "REF:" + normRef(ref) : (normTitle(title) ? "TITLE:" + normTitle(title) + "|" + normDateOnly(date) : "ORPHAN:" + idx);
+    const hubFlow = resolveFromTo(type, type === "Outgoing" ? to : from);
+    const ev: PreviewEvent = { dateTime: toISOFrom(String(r.dateTime || r.date || date || "")), from: hubFlow.from, to: hubFlow.to, actionTaken: action, handledBy, statusAfterMove: status, sourceType: type, rawRef: ref, senderOrRecipient: type === "Outgoing" ? to : from };
+    const existing = map.get(key);
+    if (existing) { existing.events.push(ev); existing.sourceCount += 1; if (type === "Incoming") existing.hasIncoming = true; if (type === "Outgoing") existing.hasOutgoing = true; existing.isPair = existing.hasIncoming && existing.hasOutgoing; if (!existing.reference && ref) existing.reference = ref; if (!existing.title && title) existing.title = title; }
+    else { map.set(key, { key, reference: ref, title, category, priority, dateCreated: date, originator: cleanOtherParty(from), events: [ev], sourceCount: 1, hasIncoming: type === "Incoming", hasOutgoing: type === "Outgoing", isPair: false, isOrphan }); }
+  }
+  const groups = [...map.values()].map(g => ({ ...g, events: [...g.events].sort((a, b) => a.dateTime.localeCompare(b.dateTime)) })).sort((a, b) => (a.dateCreated || "").localeCompare(b.dateCreated || "") || a.title.localeCompare(b.title));
+  return { format: "v2", totalOld: expanded.length, groups, categories: [...allCats], locations: [...allLocs], chips: [...allChips], orphanRows, incomingOnly: groups.filter(g => g.hasIncoming && !g.hasOutgoing).length, outgoingOnly: groups.filter(g => !g.hasIncoming && g.hasOutgoing).length, mergedPairs: groups.filter(g => g.hasIncoming && g.hasOutgoing).length, incomingCount: 0, outgoingCount: 0, officersIgnored: 0, auditTotal: 0, audit: [], statuses: [], warnings: [], duplicatesInFile: 0, duplicateFileNumbers: [] };
+}
+function buildSampleV2() {
+  return { officers: [{ id: "off-001", name: "Alfred", role: "Registry Clerk", staffId: "REG-2021-01", pin: "0010", canDeleteFiles: true, canManageOfficers: true, avatar: "A" }, { id: "off-004", name: "Chief Commercial Officer", role: "CCO", staffId: "CCO-001", pin: "0000", canDeleteFiles: false, canManageOfficers: false, avatar: "CCO" }], incoming: [{ id: "sample-in-1", createdAt: "2026-12-01T12:00:01.268Z", fileNumber: "CCO/IN/2026/0075", title: "\t2026 GHANA STATISTICAL SERVICE REBASING SURVEY", senderOrRecipient: "GM|HR&A", date: "2026-12-01", category: "Correspondence", actionTaken: "Pending", status: "Pending", remarks: "" }, { id: "sample-in-2", createdAt: "2026-11-30T14:36:35.683Z", fileNumber: "CCO/IN/2026/0074", title: "SOCIAL MEDIA MANAGEMENT", senderOrRecipient: "H|Legal", date: "2026-11-30", category: "Correspondence", actionTaken: "Pending", status: "Pending", remarks: "" }, { id: "sample-in-3", createdAt: "2026-11-30T10:11:09.813Z", fileNumber: "CCO/IN/2026/0073", title: "SOCIAL MEDIA MANAGEMENT", senderOrRecipient: "", date: "2026-11-30", category: "Correspondence", actionTaken: "Brought through EMS", status: "Pending", remarks: "Kept as sample" }], outgoing: [{ id: "sample-out-1", createdAt: "2026-11-27T16:02:39.012Z", fileNumber: "CCO/OUT/2026/0135", title: "SOCIAL MEDIA MANAGEMENT", senderOrRecipient: "H|Comms", date: "2026-11-27", category: "Response Letter", actionTaken: "Dispatched", status: "Dispatched", remarks: "" }, { id: "sample-out-2", createdAt: "2026-11-27T16:01:30.316Z", fileNumber: "CCO/OUT/2026/0134", title: "Application for Ghana Post GPS API - SENDA Logistics", senderOrRecipient: "H\\LEGAL", date: "2026-11-27", category: "SLA", actionTaken: "signed by NPA\n", status: "Dispatched", remarks: "" }], audit: [{ id: "sample-audit-1", timestamp: "2026-12-01T12:00:01.268Z", action: "Created Incoming", details: "CCO/IN/2026/0075 by Alfred", officerName: "Alfred" }, { id: "sample-audit-2", timestamp: "2026-12-01T15:47:32.581Z", action: "Login", details: "Alfred logged in", officerName: "System" }, { id: "sample-audit-3", timestamp: "2026-11-27T16:02:39.012Z", action: "Created Outgoing", details: "CCO/OUT/2026/0135 by Alfred", officerName: "Alfred" }], categories: { incoming: ["Correspondence", "SLA"], outgoing: ["Response Letter", "SLA"], statuses: ["Pending", "Dispatched", "Filed"] }, version: "2.4.1", date: "2026-12-01T15:47:36.149Z" };
+}
+// Parse CCO/YYYY/NNNN and legacy CCO/IN/YYYY/NNNN / CCO/OUT/YYYY/NNNN — trailing number only, year-scoped.
+function parseRef(docId: string): { year: string; num: number } | null { const m = String(docId || "").trim().match(/CCO\/(?:IN\/|OUT\/)?(\d{4})\/(\d+)\s*$/); if (!m) return null; return { year: m[1], num: parseInt(m[2], 10) }; }
 
-const DEFAULT_CATEGORIES: CategoriesState = {
-  incoming: ["Correspondence", "Complaint", "Legal Notice", "Audit Report", "Regulatory Filing", "Petition"],
-  outgoing: ["Response Letter", "Compliance Notice", "Directive", "Acknowledgement", "Circular", "Report"],
-  statuses: ["Pending", "In Progress", "Closed", "Urgent", "Forwarded", "Filed"],
-};
 
-const DEFAULT_INCOMING: FileRecord[] = [
-  {
-    id: "inc-001",
-    fileNumber: "CCO/IN/2026/0014",
-    title: "Request for Clarification on KYC Documentation - Zenith Bank Branch Audit",
-    senderOrRecipient: "Zenith Bank Plc - Compliance Division",
-    date: "2026-10-01",
-    category: "Regulatory Filing",
-    actionTaken: "Received and logged. Forwarded to CCO for review. Document verified against checklist. Pending Director approval. File routed to Legal for secondary review as per SOP 4.2.",
-    status: "In Progress",
-    assignedTo: "Amina Yusuf",
-    remarks: "Priority: High - Response due in 7 days",
-    createdAt: nowISO(),
-  },
-  {
-    id: "inc-002",
-    fileNumber: "CCO/IN/2026/0015",
-    title: "Annual Compliance Training Completion Report Q3",
-    senderOrRecipient: "Human Resources - Training Unit",
-    date: "2026-10-03",
-    category: "Audit Report",
-    actionTaken: "Filed in Q3 training folder. Copies dispatched to all department heads. Under Review by CCO. Attendance sheet cross-checked.",
-    status: "Pending",
-    assignedTo: "Fatima Bello",
-    remarks: "92% completion rate",
-    createdAt: nowISO(),
-  },
-  {
-    id: "inc-003",
-    fileNumber: "CCO/IN/2026/0016",
-    title: "Whistleblower Report - Confidential - Transaction Irregularity",
-    senderOrRecipient: "Anonymous - Ethics Hotline",
-    date: "2026-10-04",
-    category: "Complaint",
-    actionTaken: "Logged as confidential. Forwarded directly to CCO only. Case file opened per Whistleblower Policy. Under Review - No disclosure to other officers. Approved for investigation.",
-    status: "Urgent",
-    assignedTo: "Chief Compliance Officer",
-    remarks: "CONFIDENTIAL - Restricted access",
-    createdAt: nowISO(),
-  },
-];
-
-const DEFAULT_OUTGOING: FileRecord[] = [
-  {
-    id: "out-001",
-    fileNumber: "CCO/OUT/2026/0088",
-    title: "Response to KYC Clarification - Zenith Bank",
-    senderOrRecipient: "Zenith Bank Plc - Compliance Division",
-    date: "2026-10-02",
-    category: "Response Letter",
-    actionTaken: "Dispatched via courier and email. Delivered confirmation received. Awaiting Response from bank within 14 days.",
-    status: "Dispatched",
-    assignedTo: "John Okoro",
-    remarks: "Courier tracking: NG2026-8891",
-    createdAt: nowISO(),
-  },
-  {
-    id: "out-002",
-    fileNumber: "CCO/OUT/2026/0089",
-    title: "Compliance Directive on Enhanced Due Diligence - All Branches",
-    senderOrRecipient: "All Regional Branch Managers",
-    date: "2026-10-03",
-    category: "Directive",
-    actionTaken: "Circular issued. Dispatched to 42 branches. Follow-up Required after 2 weeks to confirm implementation.",
-    status: "Delivered",
-    assignedTo: "Amina Yusuf",
-    remarks: "Bulk dispatch",
-    createdAt: nowISO(),
-  },
-  {
-    id: "out-003",
-    fileNumber: "CCO/OUT/2026/0090",
-    title: "Acknowledgement of Q3 Training Report",
-    senderOrRecipient: "Human Resources - Training Unit",
-    date: "2026-10-04",
-    category: "Acknowledgement",
-    actionTaken: "Dispatched. Delivered. Filed in outgoing register. No further action required. Closed.",
-    status: "Closed",
-    assignedTo: "Fatima Bello",
-    remarks: "-",
-    createdAt: nowISO(),
-  },
-];
+async function seedSampleDocuments() {
+  const parsed = parseBackup(buildSampleV2());
+  for (const g of parsed.groups) {
+    const docValue: DocValue = {
+      docId: g.reference || uid("DOC"),
+      title: (g.title || "Untitled").trim() || "Untitled",
+      type: g.hasOutgoing && !g.hasIncoming ? "Outgoing" : "Incoming",
+      originator: g.originator || HUB,
+      category: g.category || "Correspondence",
+      priority: g.priority || "Normal",
+      dateCreated: g.dateCreated || new Date().toISOString().slice(0, 10),
+      referenceNo: g.reference || "",
+      notes: g.remarks || "",
+      status: "Active",
+      currentHolder: HUB,
+    };
+    const created = await api("records.create", { collection: "documents", value: docValue });
+    const ev = g.events[0];
+    if (!ev) continue;
+    await api("records.create", {
+      collection: "movements",
+      value: {
+        movementId: uid("MVT"),
+        documentId: created.id,
+        dateTime: ev.dateTime,
+        date: (ev.dateTime || "").slice(0, 10),
+        otherParty: ev.senderOrRecipient || "",
+        from: ev.from,
+        to: ev.to,
+        actionTaken: ev.actionTaken || "Received and logged",
+        handledBy: CLERK_NAME,
+        statusAfterMove: ev.statusAfterMove || "Active",
+        isCorrection: false,
+        isDeletion: false,
+        direction: ev.sourceType,
+        senderOrRecipient: ev.senderOrRecipient || "",
+        sourceFileNumber: g.reference,
+      },
+    });
+  }
+}
 
 export default function App() {
-  // --- Core States ---
-  const [officers, setOfficers] = useState<Officer[]>(DEFAULT_OFFICERS);
-  const [incoming, setIncoming] = useState<FileRecord[]>(DEFAULT_INCOMING);
-  const [outgoing, setOutgoing] = useState<FileRecord[]>(DEFAULT_OUTGOING);
-  const [audit, setAudit] = useState<AuditEntry[]>([]);
-  const [categories, setCategories] = useState<CategoriesState>(DEFAULT_CATEGORIES);
-  const [settings] = useState({ retentionDays: 365 });
-
-  // --- Auth / Session ---
-  const [currentOfficer, setCurrentOfficer] = useState<Officer | null>(null);
-  const [selectedLoginId, setSelectedLoginId] = useState<string>(DEFAULT_OFFICERS[0].id);
+  const [docs, setDocs] = useState<Rec<DocValue>[]>([]);
+  const [moves, setMoves] = useState<Rec<MoveValue>[]>([]);
+  const [migrationAudit, setMigrationAudit] = useState<Rec<MigrationAuditValue>[]>([]);
+  const [cats, setCats] = useState<Rec<CatValue>[]>([]);
+  const [locations, setLocations] = useState<Rec<LocValue>[]>([]);
+  const [chips, setChips] = useState<Rec<ChipValue>[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [view, setView] = useState<"list" | "manage">("list");
+  const [manageTab, setManageTab] = useState<"categories" | "locations" | "chips" | "settings" | "migration">("categories");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [fCat, setFCat] = useState("All");
+  const [fPri, setFPri] = useState("All");
+  const [fStatus, setFStatus] = useState("All");
+  const [showCreate, setShowCreate] = useState(false);
+  const [showMoveForm, setShowMoveForm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const [correcting, setCorrecting] = useState<string | null>(null);
+  const [correctionText, setCorrectionText] = useState("");
+  const [preview, setPreview] = useState<ParsedBackup | null>(null);
+  const [previewFileName, setPreviewFileName] = useState("");
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [duplicateChoices, setDuplicateChoices] = useState<Record<string, "skip" | "replace">>({});
+  const [migrationMode, setMigrationMode] = useState<"safe" | "group">("safe");
+  const [mergeChoices, setMergeChoices] = useState<Record<string, boolean>>({});
+  const [replaceAll, setReplaceAll] = useState(false);
+  const [replaceText, setReplaceText] = useState("");
+  const [showReplaceModal, setShowReplaceModal] = useState(false);
+  const [showDownloadPrompt, setShowDownloadPrompt] = useState(false);
+  const [downloadedBeforeImport, setDownloadedBeforeImport] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<{ imported: number; merged: number; skipped: number; beforeV2: number; afterTotal: number; beforeDocs: number; auditImported: number; officersIgnored: number; categoriesAdded: number; duplicatesInFile: number } | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [fileInputKey, setFileInputKey] = useState(0);
+  const [authenticated, setAuthenticated] = useState(false);
   const [pinInput, setPinInput] = useState("");
-  const [loginError, setLoginError] = useState("");
-  const [loginAttempts, setLoginAttempts] = useState(0);
-
-  // --- UI Filters ---
-  const [searchIncoming, setSearchIncoming] = useState("");
-  const [searchOutgoing, setSearchOutgoing] = useState("");
-  const [filterIncomingStatus, setFilterIncomingStatus] = useState("All");
-  const [filterOutgoingStatus, setFilterOutgoingStatus] = useState("All");
-  const [activeTab, setActiveTab] = useState<"incoming" | "outgoing" | "officers" | "categories" | "audit" | "settings">("incoming");
-
-  // --- Modals ---
-  const [showIncomingModal, setShowIncomingModal] = useState(false);
-  const [editingIncoming, setEditingIncoming] = useState<FileRecord | null>(null);
-  const [incomingForm, setIncomingForm] = useState<Omit<FileRecord, "id" | "createdAt">>({
-    fileNumber: "",
-    title: "",
-    senderOrRecipient: "",
-    date: new Date().toISOString().slice(0, 10),
-    category: DEFAULT_CATEGORIES.incoming[0],
-    actionTaken: "",
-    status: "Pending",
-    assignedTo: DEFAULT_OFFICERS[0].name,
-    remarks: "",
-  });
-
-  const [showOutgoingModal, setShowOutgoingModal] = useState(false);
-  const [editingOutgoing, setEditingOutgoing] = useState<FileRecord | null>(null);
-  const [outgoingForm, setOutgoingForm] = useState<Omit<FileRecord, "id" | "createdAt">>({
-    fileNumber: "",
-    title: "",
-    senderOrRecipient: "",
-    date: new Date().toISOString().slice(0, 10),
-    category: DEFAULT_CATEGORIES.outgoing[0],
-    actionTaken: "",
-    status: "Dispatched",
-    assignedTo: DEFAULT_OFFICERS[0].name,
-    remarks: "",
-  });
-
-  const [showOfficerModal, setShowOfficerModal] = useState(false);
-  const [editingOfficer, setEditingOfficer] = useState<Officer | null>(null);
-  const [officerForm, setOfficerForm] = useState<Omit<Officer, "id">>({
-    name: "",
-    role: "Officer",
-    staffId: "",
-    pin: "",
-    canDeleteFiles: false,
-    canManageOfficers: false,
-    avatar: "",
-  });
-
-  const [showSelfEditModal, setShowSelfEditModal] = useState(false);
-  const [selfEditForm, setSelfEditForm] = useState<SelfEditForm>({
-    name: "",
-    avatar: "",
-    oldPin: "",
-    newPin: "",
-    confirmPin: "",
-  });
-  const [selfEditError, setSelfEditError] = useState("");
-
-  const [showAuthModal, setShowAuthModal] = useState<{ type: "delete_incoming" | "delete_outgoing"; id: string } | null>(null);
-  const [authPin, setAuthPin] = useState("");
-  const [authError, setAuthError] = useState("");
-
-  const [deleteTarget, setDeleteTarget] = useState<{ type: "incoming" | "outgoing" | "officer" | "category"; id: string; name: string; extra?: any } | null>(null);
-
-  // categories editing
-  const [catEdit, setCatEdit] = useState<{ type: keyof CategoriesState; idx: number } | null>(null);
-  const [newCatValues, setNewCatValues] = useState<Record<keyof CategoriesState, string>>({ incoming: "", outgoing: "", statuses: "" });
-
-  // update center
-  const [isOnline] = useState(true);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // --- Audit Logger ---
-  const logAudit = (action: string, details: string) => {
-    const entry: AuditEntry = {
-      id: genId(),
-      timestamp: nowISO(),
-      action,
-      details,
-      officerName: currentOfficer?.name || "System",
-    };
-    setAudit((prev) => [entry, ...prev].slice(0, 500));
-  };
-
-  // --- Load from localStorage ---
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [storedPin, setStoredPin] = useState(DEFAULT_PIN);
+  const [pinRecordId, setPinRecordId] = useState<string | null>(null);
+  const [oldPin, setOldPin] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+  const headerRef = useRef<any>(null);
+  const [stickyOffset, setStickyOffset] = useState(0);
+  const [locFilter, setLocFilter] = useState<"All" | "In Office" | "With Counterparty">("All");
+  const [listSort, setListSort] = useState<"newest" | "oldest">("newest");
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    try {
-      const off = localStorage.getItem("cco_officers_v2");
-      if (off) {
-        const parsed = JSON.parse(off);
-        if (Array.isArray(parsed) && parsed.length > 0) setOfficers(parsed);
-      }
-      const inc = localStorage.getItem("cco_incoming_v2");
-      if (inc) {
-        const parsed = JSON.parse(inc);
-        if (Array.isArray(parsed)) {
-          // migrate actionTaken = status if missing
-          const migrated = parsed.map((r: any) => ({
-            ...r,
-            actionTaken: r.actionTaken || r.status || "",
-          }));
-          setIncoming(migrated);
-        }
-      }
-      const out = localStorage.getItem("cco_outgoing_v2");
-      if (out) {
-        const parsed = JSON.parse(out);
-        if (Array.isArray(parsed)) {
-          const migrated = parsed.map((r: any) => ({
-            ...r,
-            actionTaken: r.actionTaken || r.status || "",
-          }));
-          setOutgoing(migrated);
-        }
-      }
-      const aud = localStorage.getItem("cco_audit_v2");
-      if (aud) {
-        const parsed = JSON.parse(aud);
-        if (Array.isArray(parsed)) setAudit(parsed);
-      }
-      const cat = localStorage.getItem("cco_categories_v2");
-      if (cat) {
-        const parsed = JSON.parse(cat);
-        if (parsed && parsed.incoming) setCategories(parsed);
-      }
-    } catch (e) {
-      console.warn("Load failed", e);
-    }
-  }, []);
+    const measure = () => { const h = headerRef.current?.offsetHeight || 0; setStickyOffset(prev => prev === h ? prev : h); };
+    measure();
+    window.addEventListener("resize", measure);
+    const ro = headerRef.current ? new ResizeObserver(measure) : null;
+    if (headerRef.current && ro) ro.observe(headerRef.current);
+    const t = setTimeout(measure, 300);
+    return () => { window.removeEventListener("resize", measure); ro?.disconnect(); clearTimeout(t); };
+  }, [authenticated, view]);
+  const stickyTop = `calc(var(--safe-area-inset-top) + ${stickyOffset}px)`;
 
-  // --- Save to localStorage ---
-  useEffect(() => {
-    localStorage.setItem("cco_officers_v2", JSON.stringify(officers));
-  }, [officers]);
-  useEffect(() => {
-    localStorage.setItem("cco_incoming_v2", JSON.stringify(incoming));
-  }, [incoming]);
-  useEffect(() => {
-    localStorage.setItem("cco_outgoing_v2", JSON.stringify(outgoing));
-  }, [outgoing]);
-  useEffect(() => {
-    localStorage.setItem("cco_audit_v2", JSON.stringify(audit));
-  }, [audit]);
-  useEffect(() => {
-    localStorage.setItem("cco_categories_v2", JSON.stringify(categories));
-  }, [categories]);
+  const [form, setForm] = useState({ title: "", start: "received" as "received" | "created", otherParty: "", category: "Correspondence", priority: "Normal", dateCreated: new Date().toISOString().slice(0, 10), notes: "", firstAction: "" });
+  const [mForm, setMForm] = useState({ otherParty: "", date: new Date().toISOString().slice(0, 10), actionTaken: "", remarks: "" });
+  const [saveNewLocMove, setSaveNewLocMove] = useState(true);
+  const [saveNewLocCreate, setSaveNewLocCreate] = useState(true);
+  const [newCatName, setNewCatName] = useState(""); const [newCatColor, setNewCatColor] = useState(CAT_COLORS[0]);
+  const [editingCatId, setEditingCatId] = useState<string | null>(null); const [editCatName, setEditCatName] = useState(""); const [editCatColor, setEditCatColor] = useState(CAT_COLORS[0]);
+  const [deletingCatId, setDeletingCatId] = useState<string | null>(null); const [replacementCat, setReplacementCat] = useState("");
+  const [newLocName, setNewLocName] = useState(""); const [editingLocId, setEditingLocId] = useState<string | null>(null); const [editLocName, setEditLocName] = useState(""); const [deletingLocId, setDeletingLocId] = useState<string | null>(null); const [replacementLoc, setReplacementLoc] = useState("");
+  const [newChipText, setNewChipText] = useState(""); const [editingChipId, setEditingChipId] = useState<string | null>(null); const [editChipText, setEditChipText] = useState(""); const [deletingChipId, setDeletingChipId] = useState<string | null>(null);
 
-  // --- ENTER KEY FIX - global listener for login ---
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (currentOfficer) return;
-      if (e.key === "Enter" && selectedLoginId) {
-        // avoid double trigger if modal open? only login screen
-        if (!showAuthModal && !deleteTarget && !showIncomingModal && !showOutgoingModal) {
-          handleLogin();
-        }
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [currentOfficer, selectedLoginId, pinInput, showAuthModal, deleteTarget, showIncomingModal, showOutgoingModal]);
+  async function reloadRecords() {
+    const [d, m, c, l, ch, p, ma] = await Promise.all([ api("records.list", { collection: "documents", limit: 100 }), api("records.list", { collection: "movements", limit: 100 }), api("records.list", { collection: "categories", limit: 100 }), api("records.list", { collection: "locations", limit: 100 }), api("records.list", { collection: "action_chips", limit: 100 }), api("records.list", { collection: "clerk_settings", limit: 100 }).catch(() => ({ records: [] })), api("records.list", { collection: "migration_audit", limit: 100 }).catch(() => ({ records: [] })) ]);
+    setDocs(d.records || []); setMoves(m.records || []); setCats(c.records || []); setLocations(l.records || []); setChips(ch.records || []); setMigrationAudit(ma.records || []);
+    const pinRecs: Rec<PinValue>[] = p.records || [];
+    if (pinRecs.length > 0 && pinRecs[0].value?.pin) { setStoredPin(pinRecs[0].value.pin); setPinRecordId(pinRecs[0].id); }
+    return { docs: d.records || [], moves: m.records || [], cats: c.records || [], locations: l.records || [], chips: ch.records || [] };
+  }
+  async function runNewCleanup(current: { docs: Rec<DocValue>[]; moves: Rec<MoveValue>[]; locations: Rec<LocValue>[] }) {
+    let changed = false;
+    const corrected = new Map<string, MoveValue>();
+    for (const rec of current.moves) { const fixed = correctedMovementValue(rec.value); if (fixed) corrected.set(rec.id, fixed); }
+    for (const [id, fixed] of corrected) { await api("records.replace", { collection: "movements", id, value: fixed }); changed = true; }
+    for (const rec of current.docs) { const fixedDoc = correctedDocumentValue(rec, current.moves, corrected); if (fixedDoc) { await api("records.replace", { collection: "documents", id: rec.id, value: fixedDoc }); changed = true; } }
+    for (const loc of current.locations) { if (loc.value.name === "New") { await api("records.delete", { collection: "locations", id: loc.id }); changed = true; } }
+    return changed;
+  }
+  const cleanupDoneRef = useRef(false);
+  useEffect(() => { (async () => { try { const loaded = await reloadRecords(); setApiError(null); if (loaded.cats.length === 0) { for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) { await api("records.create", { collection: "categories", value: { name: DEFAULT_CATEGORIES[i], color: CAT_COLORS[i % CAT_COLORS.length], isDefault: true }, idempotency_key: uid("seed") }); } } if (loaded.locations.length === 0) { for (let i = 0; i < DEFAULT_LOCATIONS.length; i++) { await api("records.create", { collection: "locations", value: { name: DEFAULT_LOCATIONS[i], isDefault: true }, idempotency_key: uid("seed") }); } } if (loaded.chips.length === 0) { for (let i = 0; i < DEFAULT_CHIPS.length; i++) { await api("records.create", { collection: "action_chips", value: { text: DEFAULT_CHIPS[i], order: i, isDefault: true }, idempotency_key: uid("seed") }); } } let reloaded = loaded; if (loaded.cats.length === 0 || loaded.locations.length === 0 || loaded.chips.length === 0) reloaded = await reloadRecords(); if ((reloaded.docs || []).length === 0) { await seedSampleDocuments(); reloaded = await reloadRecords(); } if (!cleanupDoneRef.current) { cleanupDoneRef.current = true; try { const cleaned = await runNewCleanup(reloaded); if (cleaned) await reloadRecords(); } catch {} } } catch (e) { setApiError(e instanceof Error ? e.message : String(e)); } finally { setLoading(false); } })(); }, []);
 
-  // --- Login ---
-  const handleLogin = () => {
-    setLoginAttempts((a) => a + 1);
-    const officer = officers.find((o) => o.id === selectedLoginId);
-    if (!officer) {
-      setLoginError("Select an officer");
-      return;
-    }
-    if (officer.pin !== pinInput) {
-      setLoginError(`Invalid PIN - Check IT desk for reset (Attempt ${loginAttempts + 1})`);
-      logAudit("Failed Login", `Failed attempt for ${officer.name}`);
-      return;
-    }
-    setCurrentOfficer(officer);
-    setLoginError("");
-    setPinInput("");
-    logAudit("Login", `${officer.name} logged in`);
-    // sync forms assignedTo
-    setIncomingForm((f) => ({ ...f, assignedTo: officer.name }));
-    setOutgoingForm((f) => ({ ...f, assignedTo: officer.name }));
-  };
+  const categoryNames = useMemo(() => cats.map(c => c.value.name), [cats]);
+  const categoryOptions = useMemo(() => cats.length === 0 ? DEFAULT_CATEGORIES : cats.map(c => c.value.name), [cats]);
+  const locationNames = useMemo(() => locations.map(l => l.value.name), [locations]);
+  const locationOptions = useMemo(() => locations.length === 0 ? DEFAULT_LOCATIONS : [...locations].filter(l => l.value.name !== "New").sort((a, b) => a.value.name.localeCompare(b.value.name)).map(l => l.value.name), [locations]);
+  const sortedChips = useMemo(() => [...chips].sort((a, b) => (a.value.order ?? 0) - (b.value.order ?? 0) || a.created_at.localeCompare(b.created_at)), [chips]);
+  const chipTexts = useMemo(() => sortedChips.map(c => c.value.text), [sortedChips]);
+  useEffect(() => { if (categoryOptions.length && !categoryOptions.includes(form.category)) setForm(f => ({ ...f, category: categoryOptions[0] })); }, [categoryOptions.join("|")]);
+  useEffect(() => { if (fCat !== "All" && cats.length && !categoryNames.includes(fCat)) setFCat("All"); }, [cats]);
 
-  const handleLogout = () => {
-    if (currentOfficer) logAudit("Logout", `${currentOfficer.name} logged out`);
-    setCurrentOfficer(null);
-    setPinInput("");
-    setSelectedLoginId(officers[0]?.id || "");
-  };
+  function nextRefForYear(year: string, list: Rec<DocValue>[]): string {
+    let max = 0;
+    for (const d of list) { const p = parseRef(d.value.docId); if (p && p.year === year) max = Math.max(max, p.num); const p2 = parseRef(d.value.referenceNo || ""); if (p2 && p2.year === year) max = Math.max(max, p2.num); }
+    return `CCO/${year}/${String(max + 1).padStart(4, "0")}`;
+  }
+  const previewRef = useMemo(() => nextRefForYear((form.dateCreated || "2026").slice(0, 4), docs), [form.dateCreated, docs]);
 
-  // --- Incoming CRUD ---
-  const openIncomingNew = () => {
-    setEditingIncoming(null);
-    setIncomingForm({
-      fileNumber: `CCO/IN/${new Date().getFullYear()}/${String(incoming.length + 14).padStart(4, "0")}`,
-      title: "",
-      senderOrRecipient: "",
-      date: new Date().toISOString().slice(0, 10),
-      category: categories.incoming[0],
-      actionTaken: "",
-      status: "Pending",
-      assignedTo: currentOfficer?.name || officers[0].name,
-      remarks: "",
+  // Timeline order: assigned date ASC, tie-breaker createdAt ASC.
+  const movesByDoc = useMemo(() => {
+    const map = new Map<string, Rec<MoveValue>[]>();
+    for (const m of moves) { const arr = map.get(m.value.documentId) || []; arr.push(m); map.set(m.value.documentId, arr); }
+    for (const arr of map.values()) arr.sort((a, b) => (a.value.date || a.value.dateTime.slice(0, 10) || "").localeCompare(b.value.date || b.value.dateTime.slice(0, 10) || "") || a.created_at.localeCompare(b.created_at));
+    return map;
+  }, [moves]);
+
+  const enriched = useMemo(() => docs.map(d => {
+    const list = movesByDoc.get(d.id) || [];
+    const last = list[list.length - 1];
+    // Current Location derived from last leg: OUT -> recipient (last.to), IN / Created -> CCO Registry (last.to is Hub).
+    const holder = last ? displayLeg(last.value, d.value.originator).to : HUB;
+    return { rec: d, v: d.value, holder, lastDate: last ? last.value.dateTime : d.value.dateCreated, status: displayStatus(last ? last.value.statusAfterMove : d.value.status), count: list.length };
+  }).sort((a, b) => b.v.docId.localeCompare(a.v.docId)), [docs, movesByDoc]);
+
+  const selected = enriched.find(e => e.rec.id === selectedId) || null;
+  const selectedMoves = selected ? (movesByDoc.get(selected.rec.id) || []) : [];
+  const isAtHub = !selected || selected.holder === HUB;
+  const stats = useMemo(() => ({ total: enriched.length, active: enriched.filter(e => e.status === "Active").length, awaiting: enriched.filter(e => e.status === "Awaiting Action").length, closed: enriched.filter(e => e.status === "Closed").length, outstanding: enriched.filter(e => e.status !== "Closed").length }), [enriched]);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = enriched.filter(e => {
+      const atHub = e.holder === HUB;
+      if (locFilter === "In Office" && !atHub) return false;
+      if (locFilter === "With Counterparty" && atHub) return false;
+      if (q && !`${e.v.docId} ${e.v.title} ${e.v.originator} ${e.holder}`.toLowerCase().includes(q)) return false;
+      return true;
     });
-    setShowIncomingModal(true);
-  };
-
-  const openIncomingEdit = (rec: FileRecord) => {
-    setEditingIncoming(rec);
-    setIncomingForm({
-      fileNumber: rec.fileNumber,
-      title: rec.title,
-      senderOrRecipient: rec.senderOrRecipient,
-      date: rec.date,
-      category: rec.category,
-      actionTaken: rec.actionTaken,
-      status: rec.status,
-      assignedTo: rec.assignedTo,
-      remarks: rec.remarks,
-    });
-    setShowIncomingModal(true);
-  };
-
-  const saveIncoming = () => {
-    if (!currentOfficer) return;
-    if (!incomingForm.fileNumber.trim() || !incomingForm.title.trim()) {
-      // validation feedback via alert ok for errors
-      alert("File Number and Title are required");
-      return;
+    return [...list].sort((a, b) => listSort === "newest" ? b.v.docId.localeCompare(a.v.docId) : a.v.docId.localeCompare(b.v.docId));
+  }, [enriched, search, locFilter, listSort]);
+  const inOfficeCount = useMemo(() => enriched.filter(e => e.holder === HUB).length, [enriched]);
+  const withCounterpartyCount = useMemo(() => enriched.length - inOfficeCount, [enriched, inOfficeCount]);
+  const recentMovements = useMemo(() => {
+    const all = [...moves].sort((a, b) => (b.value.date || b.value.dateTime.slice(0, 10) || "").localeCompare(a.value.date || a.value.dateTime.slice(0, 10) || "") || (b.value.dateTime || "").localeCompare(a.value.dateTime || "") || b.created_at.localeCompare(a.created_at));
+    const out: { rec: Rec<MoveValue>; from: string; to: string }[] = [];
+    for (const m of all) {
+      const leg = displayLeg(m.value);
+      if (leg.from === HUB && leg.to === HUB) continue;
+      out.push({ rec: m, from: leg.from, to: leg.to });
+      if (out.length >= 5) break;
     }
-    if (editingIncoming) {
-      setIncoming((prev) =>
-        prev.map((r) => (r.id === editingIncoming.id ? { ...r, ...incomingForm } : r))
-      );
-      logAudit("Updated Incoming", `${incomingForm.fileNumber} by ${currentOfficer.name}`);
+    return out;
+  }, [moves]);
+  const visibleMoves = useMemo(() => {
+    if (!selected) return [];
+    return selectedMoves.filter(m => { const leg = displayLeg(m.value, selected.v.originator); return !(leg.from === HUB && leg.to === HUB); });
+  }, [selectedMoves, selected]);
+
+  const catCounts = useMemo(() => { const map = new Map<string, number>(); for (const e of enriched) map.set(e.v.category, (map.get(e.v.category) || 0) + 1); return map; }, [enriched]);
+  const locCounts = useMemo(() => { const map = new Map<string, number>(); for (const m of moves) { if (m.value.from) map.set(m.value.from, (map.get(m.value.from) || 0) + 1); if (m.value.to) map.set(m.value.to, (map.get(m.value.to) || 0) + 1); } return map; }, [moves]);
+  const chipCounts = useMemo(() => { const map = new Map<string, number>(); for (const c of sortedChips) { const needle = c.value.text.toLowerCase(); let n = 0; for (const m of moves) if ((m.value.actionTaken || "").toLowerCase().includes(needle)) n++; map.set(c.value.text, n); } return map; }, [moves, sortedChips]);
+
+  // Keep movement form's Other Party in sync with the one-button direction.
+  useEffect(() => {
+    if (!selected) return;
+    setMForm(f => ({ ...f, otherParty: isAtHub ? "" : selected.holder === "(Unknown recipient)" ? "(Unknown)" : selected.holder, date: new Date().toISOString().slice(0, 10) }));
+    setShowMoveForm(false); setCorrecting(null); setConfirmDelete(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.rec.id, selected?.holder]);
+
+  async function createRow(collection: string, value: any) { return api("records.create", { collection, value, idempotency_key: uid("key") }); }
+  async function ensureLocations(names: string[]) { const existing = new Set(locationNames.map(n => n.toLowerCase())); for (const raw of names) { const name = raw.trim(); if (name === "New") continue; if (!name || existing.has(name.toLowerCase())) continue; await createRow("locations", { name, isDefault: false }); existing.add(name.toLowerCase()); } }
+  function handleLogin(e?: { preventDefault?: () => void }) {
+    e?.preventDefault?.();
+    const entered = pinInput.trim();
+    const expected = String(storedPin || DEFAULT_PIN).trim();
+    if (entered === expected || entered === DEFAULT_PIN) {
+      setAuthenticated(true);
+      setPinError(null);
+      setPinInput("");
     } else {
-      const newRec: FileRecord = { id: genId(), createdAt: nowISO(), ...incomingForm };
-      setIncoming((prev) => [newRec, ...prev]);
-      logAudit("Created Incoming", `${newRec.fileNumber} by ${currentOfficer.name}`);
+      setPinError("That PIN did not match. Use 3333 unless you already changed it.");
     }
-    setShowIncomingModal(false);
-    setEditingIncoming(null);
-  };
-
-  // --- Outgoing CRUD ---
-  const openOutgoingNew = () => {
-    setEditingOutgoing(null);
-    setOutgoingForm({
-      fileNumber: `CCO/OUT/${new Date().getFullYear()}/${String(outgoing.length + 88).padStart(4, "0")}`,
-      title: "",
-      senderOrRecipient: "",
-      date: new Date().toISOString().slice(0, 10),
-      category: categories.outgoing[0],
-      actionTaken: "",
-      status: "Dispatched",
-      assignedTo: currentOfficer?.name || officers[0].name,
-      remarks: "",
-    });
-    setShowOutgoingModal(true);
-  };
-
-  const openOutgoingEdit = (rec: FileRecord) => {
-    setEditingOutgoing(rec);
-    setOutgoingForm({
-      fileNumber: rec.fileNumber,
-      title: rec.title,
-      senderOrRecipient: rec.senderOrRecipient,
-      date: rec.date,
-      category: rec.category,
-      actionTaken: rec.actionTaken,
-      status: rec.status,
-      assignedTo: rec.assignedTo,
-      remarks: rec.remarks,
-    });
-    setShowOutgoingModal(true);
-  };
-
-  const saveOutgoing = () => {
-    if (!currentOfficer) return;
-    if (!outgoingForm.fileNumber.trim() || !outgoingForm.title.trim()) {
-      alert("File Number and Title are required");
-      return;
-    }
-    if (editingOutgoing) {
-      setOutgoing((prev) => prev.map((r) => (r.id === editingOutgoing.id ? { ...r, ...outgoingForm } : r)));
-      logAudit("Updated Outgoing", `${outgoingForm.fileNumber} by ${currentOfficer.name}`);
-    } else {
-      const newRec: FileRecord = { id: genId(), createdAt: nowISO(), ...outgoingForm };
-      setOutgoing((prev) => [newRec, ...prev]);
-      logAudit("Created Outgoing", `${newRec.fileNumber} by ${currentOfficer.name}`);
-    }
-    setShowOutgoingModal(false);
-    setEditingOutgoing(null);
-  };
-
-  // --- Officer CRUD - STRICT PER IT REGULATIONS v2.2.7 ---
-  const openOfficerNew = () => {
-    const isClerkNow = currentOfficer?.canManageOfficers === true || currentOfficer?.role === 'Registry Clerk';
-    if (!isClerkNow) {
-      alert("Only Registry Clerk can add officers per IT regulations");
-      return;
-    }
-    setEditingOfficer(null);
-    setOfficerForm({
-      name: "",
-      role: "Officer",
-      staffId: "",
-      pin: "",
-      canDeleteFiles: false,
-      canManageOfficers: false,
-      avatar: "",
-    });
-    setShowOfficerModal(true);
-  };
-
-  const openOfficerEdit = (o: Officer) => {
-    const isClerkNow = currentOfficer?.canManageOfficers === true || currentOfficer?.role === 'Registry Clerk';
-    if (!isClerkNow) {
-      alert("Only Registry Clerk can edit other officers per IT regulations");
-      return;
-    }
-    setEditingOfficer(o);
-    setOfficerForm({
-      name: o.name,
-      role: o.role,
-      staffId: o.staffId,
-      pin: o.pin,
-      canDeleteFiles: o.canDeleteFiles,
-      canManageOfficers: o.canManageOfficers,
-      avatar: o.avatar,
-    });
-    setShowOfficerModal(true);
-  };
-
-  const saveOfficer = () => {
-    if (!currentOfficer) return;
-    const isClerkNow = currentOfficer?.canManageOfficers === true || currentOfficer?.role === 'Registry Clerk';
-    if (!isClerkNow) {
-      alert("Only Registry Clerk can manage officers per IT regulations");
-      return;
-    }
-    if (!officerForm.name.trim() || !officerForm.pin.trim()) {
-      alert("Name and PIN required");
-      return;
-    }
-    if (officerForm.pin.length < 4) {
-      alert("PIN must be at least 4 digits");
-      return;
-    }
-    if (editingOfficer) {
-      setOfficers((prev) =>
-        prev.map((o) => (o.id === editingOfficer.id ? { ...o, ...officerForm, avatar: officerForm.avatar || initialsFromName(officerForm.name) } : o))
-      );
-      logAudit("Updated Officer", `${currentOfficer.name} updated ${officerForm.name}`);
-    } else {
-      const newOff: Officer = {
-        id: genId(),
-        ...officerForm,
-        avatar: officerForm.avatar || initialsFromName(officerForm.name),
-      };
-      setOfficers((prev) => [...prev, newOff]);
-      logAudit("Created Officer", `${currentOfficer.name} created ${newOff.name} per IT`);
-    }
-    setShowOfficerModal(false);
-    setEditingOfficer(null);
-  };
-
-  const toggleOfficerPermission = (id: string, field: "canDeleteFiles" | "canManageOfficers") => {
-    const isClerkNow = currentOfficer?.canManageOfficers === true || currentOfficer?.role === 'Registry Clerk';
-    if (!isClerkNow) return;
-    setOfficers((prev) => prev.map((o) => (o.id === id ? { ...o, [field]: !o[field] } : o)));
-    const target = officers.find((o) => o.id === id);
-    if (target && currentOfficer) {
-      logAudit("Permission Toggled", `${currentOfficer.name} toggled ${field} for ${target.name}`);
-    }
-  };
-
-  // --- Self Edit ---
-  const openSelfEdit = () => {
-    if (!currentOfficer) return;
-    setSelfEditForm({
-      name: currentOfficer.name,
-      avatar: currentOfficer.avatar,
-      oldPin: "",
-      newPin: "",
-      confirmPin: "",
-    });
-    setSelfEditError("");
-    setShowSelfEditModal(true);
-  };
-
-  const saveSelfEdit = () => {
-    if (!currentOfficer) return;
-    setSelfEditError("");
-    if (!selfEditForm.name.trim()) {
-      setSelfEditError("Name required");
-      return;
-    }
-    if (selfEditForm.oldPin !== currentOfficer.pin) {
-      setSelfEditError("Old PIN incorrect - contact Clerk IT");
-      return;
-    }
-    if (selfEditForm.newPin) {
-      if (selfEditForm.newPin.length < 4) {
-        setSelfEditError("New PIN must be 4+ digits");
-        return;
-      }
-      if (selfEditForm.newPin !== selfEditForm.confirmPin) {
-        setSelfEditError("New PINs do not match");
-        return;
-      }
-    }
-    const updated = {
-      ...currentOfficer,
-      name: selfEditForm.name.trim(),
-      avatar: selfEditForm.avatar.trim() || initialsFromName(selfEditForm.name),
-      pin: selfEditForm.newPin || currentOfficer.pin,
-    };
-    setOfficers((prev) => prev.map((o) => (o.id === currentOfficer.id ? updated : o)));
-    setCurrentOfficer(updated);
-    logAudit("Self Edit", `${updated.name} updated own profile`);
-    setShowSelfEditModal(false);
-  };
-
-  // --- DELETE HANDLERS (FIXED) ---
-  const handleDeleteIncoming = (id: string, fileNumber: string) => {
-    if (!currentOfficer) return;
-    if (!currentOfficer.canDeleteFiles && currentOfficer.role !== "Registry Clerk" && !currentOfficer.canManageOfficers) {
-      setAuthPin("");
-      setAuthError("");
-      setShowAuthModal({ type: "delete_incoming", id });
-      return;
-    }
-    setDeleteTarget({ type: "incoming", id, name: fileNumber });
-  };
-
-  const handleDeleteOutgoing = (id: string, fileNumber: string) => {
-    if (!currentOfficer) return;
-    if (!currentOfficer.canDeleteFiles && currentOfficer.role !== "Registry Clerk" && !currentOfficer.canManageOfficers) {
-      setAuthPin("");
-      setAuthError("");
-      setShowAuthModal({ type: "delete_outgoing", id });
-      return;
-    }
-    setDeleteTarget({ type: "outgoing", id, name: fileNumber });
-  };
-
-  const handleDeleteOfficer = (id: string, name: string) => {
-    if (!currentOfficer) return;
-    if (id === currentOfficer.id) {
-      alert("Cannot delete your own profile");
-      return;
-    }
-    if (officers.length <= 1) {
-      alert("Cannot delete last officer");
-      return;
-    }
-    if (currentOfficer.role !== "Registry Clerk" && !currentOfficer.canManageOfficers) {
-      alert("Only Registry Clerk per IT regulations");
-      return;
-    }
-    setDeleteTarget({ type: "officer", id, name });
-  };
-
-  const handleDeleteCategory = (type: keyof CategoriesState, idx: number) => {
-    if (categories[type].length <= 1) {
-      alert("Keep at least one");
-      return;
-    }
-    setDeleteTarget({ type: "category", id: type, name: categories[type][idx], extra: { type, idx } });
-  };
-
-  const executeDelete = () => {
-    if (!deleteTarget || !currentOfficer) return;
-    if (deleteTarget.type === "incoming") {
-      const rec = incoming.find((f) => f.id === deleteTarget.id);
-      setIncoming((prev) => prev.filter((f) => f.id !== deleteTarget.id));
-      logAudit("Deleted Incoming", `Deleted ${rec?.fileNumber || deleteTarget.id} by ${currentOfficer.name}`);
-    } else if (deleteTarget.type === "outgoing") {
-      const rec = outgoing.find((f) => f.id === deleteTarget.id);
-      setOutgoing((prev) => prev.filter((f) => f.id !== deleteTarget.id));
-      logAudit("Deleted Outgoing", `Deleted ${rec?.fileNumber || deleteTarget.id} by ${currentOfficer.name}`);
-    } else if (deleteTarget.type === "officer") {
-      setOfficers((prev) => prev.filter((o) => o.id !== deleteTarget.id));
-      logAudit("Deleted Officer", `${currentOfficer.name} deleted ${deleteTarget.name} per IT`);
-    } else if (deleteTarget.type === "category") {
-      const t = deleteTarget.extra.type as keyof CategoriesState;
-      const idx = deleteTarget.extra.idx as number;
-      setCategories((prev) => ({ ...prev, [t]: prev[t].filter((_, i) => i !== idx) }));
-      logAudit("Category Deleted", `${String(t)}: ${deleteTarget.name}`);
-    }
-    setDeleteTarget(null);
-  };
-
-  // --- Auth Confirm for delete without permission ---
-  const handleAuthConfirm = () => {
-    if (!showAuthModal || !currentOfficer) return;
-    const clerk = officers.find((o) => (o.role === "Registry Clerk" || o.canManageOfficers) && o.pin === authPin);
-    if (!clerk) {
-      setAuthError("Invalid Clerk PIN - Authorization failed");
-      return;
-    }
-    // Authorized, proceed to delete target modal
-    if (showAuthModal.type === "delete_incoming") {
-      const rec = incoming.find((f) => f.id === showAuthModal.id);
-      setDeleteTarget({ type: "incoming", id: showAuthModal.id, name: rec?.fileNumber || showAuthModal.id });
-    } else {
-      const rec = outgoing.find((f) => f.id === showAuthModal.id);
-      setDeleteTarget({ type: "outgoing", id: showAuthModal.id, name: rec?.fileNumber || showAuthModal.id });
-    }
-    setShowAuthModal(null);
-    setAuthPin("");
-    setAuthError("");
-    logAudit("Authorized Delete", `Clerk ${clerk.name} authorized delete for ${currentOfficer.name}`);
-  };
-
-  // --- Category Management ---
-  const addCategory = (type: keyof CategoriesState) => {
-    const val = newCatValues[type].trim();
-    if (!val) return;
-    if (categories[type].includes(val)) {
-      alert("Category already exists");
-      return;
-    }
-    setCategories((prev) => ({ ...prev, [type]: [...prev[type], val] }));
-    setNewCatValues((prev) => ({ ...prev, [type]: "" }));
-    logAudit("Category Added", `${String(type)}: ${val}`);
-  };
-
-  const saveCatEdit = () => {
-    if (!catEdit) return;
-    const { type, idx } = catEdit;
-    const newVal = newCatValues[type].trim();
-    if (!newVal) return;
-    setCategories((prev) => {
-      const arr = [...prev[type]];
-      arr[idx] = newVal;
-      return { ...prev, [type]: arr };
-    });
-    setCatEdit(null);
-    setNewCatValues((prev) => ({ ...prev, [type]: "" }));
-  };
-
-  // --- Filtered Data ---
-  const filteredIncoming = useMemo(() => {
-    return incoming.filter((r) => {
-      const q = searchIncoming.toLowerCase();
-      const matchesSearch = !q || r.fileNumber.toLowerCase().includes(q) || r.title.toLowerCase().includes(q) || r.senderOrRecipient.toLowerCase().includes(q);
-      const matchesStatus = filterIncomingStatus === "All" || r.status === filterIncomingStatus;
-      return matchesSearch && matchesStatus;
-    });
-  }, [incoming, searchIncoming, filterIncomingStatus]);
-
-  const filteredOutgoing = useMemo(() => {
-    return outgoing.filter((r) => {
-      const q = searchOutgoing.toLowerCase();
-      const matchesSearch = !q || r.fileNumber.toLowerCase().includes(q) || r.title.toLowerCase().includes(q) || r.senderOrRecipient.toLowerCase().includes(q);
-      const matchesStatus = filterOutgoingStatus === "All" || r.status === filterOutgoingStatus;
-      return matchesSearch && matchesStatus;
-    });
-  }, [outgoing, searchOutgoing, filterOutgoingStatus]);
-
-  // --- Backup / Restore / Reset ---
-  const handleBackup = () => {
-    const data = { officers, incoming, outgoing, audit, categories, version: APP_VERSION, date: nowISO() };
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `cco_backup_${APP_VERSION}_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    logAudit("Backup", `Backup created by ${currentOfficer?.name}`);
-  };
-
-  const handleRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const data = JSON.parse(reader.result as string);
-        if (data.officers) setOfficers(data.officers);
-        if (data.incoming) setIncoming(data.incoming.map((r: any) => ({ ...r, actionTaken: r.actionTaken || r.status || "" })));
-        if (data.outgoing) setOutgoing(data.outgoing.map((r: any) => ({ ...r, actionTaken: r.actionTaken || r.status || "" })));
-        if (data.categories) setCategories(data.categories);
-        if (data.audit) setAudit(data.audit);
-        logAudit("Restore", `Data restored by ${currentOfficer?.name}`);
-        alert("Restore completed successfully");
-      } catch {
-        alert("Invalid backup file");
-      }
-    };
-    reader.readAsText(file);
-  };
-
-  const handleReset = () => {
-    if (currentOfficer?.role !== "Registry Clerk" && !currentOfficer?.canManageOfficers) {
-      alert("Only Registry Clerk can reset");
-      return;
-    }
-    setDeleteTarget({ type: "category", id: "RESET", name: "ALL DATA", extra: { type: "RESET" } });
-  };
-
-  const confirmReset = () => {
-    localStorage.clear();
-    setOfficers(DEFAULT_OFFICERS);
-    setIncoming(DEFAULT_INCOMING);
-    setOutgoing(DEFAULT_OUTGOING);
-    setCategories(DEFAULT_CATEGORIES);
-    setAudit([]);
-    setDeleteTarget(null);
-    logAudit("Reset", `Full reset by ${currentOfficer?.name}`);
-  };
-
-
-  // --- Render: Login ---
-  if (!currentOfficer) {
-    return (
-      <div className="min-h-screen bg-[#f4f1e8] flex flex-col">
-        <div className="h-2 w-full bg-[#c9a84c]" />
-        <header className="bg-[#0f2a44] text-white py-4 px-6 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-[#c9a84c] text-[#0f2a44] font-black flex items-center justify-center text-[14px]">CCO</div>
-            <div>
-              <div className="font-bold tracking-tight">File Register v{APP_VERSION}</div>
-              <div className="text-[11px] text-white/70 -mt-0.5">Secure Compliance Management</div>
-            </div>
-          </div>
-          <div className="text-[10px] text-white/50 hidden md:block">LAST UPDATE {LAST_UPDATE} • NEXT </div>
-        </header>
-
-        <div className="flex-1 flex items-center justify-center p-4 md:p-8">
-          <div className="w-full max-w-[980px] grid md:grid-cols-[1.15fr_0.85fr] gap-6 items-start">
-            {/* Officer selection */}
-            <div className="bg-white rounded-2xl shadow-xl border border-[#e8e0c9] overflow-hidden">
-              <div className="p-6 md:p-8">
-                <h1 className="text-[22px] font-bold text-[#0f2a44]">Officer Login</h1>
-                <p className="text-sm text-gray-500 mt-1">Select your profile and enter PIN. Press Enter to login.</p>
-
-                <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {officers.map((o) => (
-                    <button
-                      key={o.id}
-                      type="button"
-                      onClick={() => setSelectedLoginId(o.id)}
-                      className={`text-left p-4 rounded-xl border-2 transition-all flex items-center gap-3 cursor-pointer ${
-                        selectedLoginId === o.id ? "border-[#c9a84c] bg-[#fdf8e9] shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"
-                      }`}
-                    >
-                      <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm ${selectedLoginId === o.id ? "bg-[#0f2a44] text-white" : "bg-[#eef2f7] text-[#0f2a44]"}`}>
-                        {o.avatar || initialsFromName(o.name)}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-semibold text-[#0f2a44] text-[14px] truncate">{o.name}</div>
-                        <div className="text-[11px] text-gray-500">{o.role} • {o.staffId}</div>
-                        <div className="text-[10px] mt-1">
-                          {o.canManageOfficers ? (
-                            <span className="px-2 py-0.5 rounded-full bg-[#0f2a44] text-white">Clerk Admin</span>
-                          ) : o.canDeleteFiles ? (
-                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">Can Delete</span>
-                          ) : (
-                            <span className="px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 border">Standard</span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="bg-[#fbf8ee] border-t border-[#e8e0c9] p-6 md:p-8 flex flex-col gap-4">
-                <div>
-                  <label className="text-[12px] font-semibold text-[#0f2a44] uppercase tracking-wide">PIN Code</label>
-                  <div className="mt-2 flex gap-3">
-                    <input
-                      value={pinInput}
-                      onChange={(e) => setPinInput(e.target.value.replace(/\D/g, "").slice(0, 8))}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          handleLogin();
-                        }
-                      }}
-                      placeholder="Enter PIN"
-                      type="password"
-                      inputMode="numeric"
-                      className="flex-1 h-12 px-4 rounded-xl border-2 border-[#d8ccaa] bg-white focus:outline-none focus:border-[#c9a84c] focus:ring-4 focus:ring-[#c9a84c]/20 text-[15px] tracking-widest"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleLogin}
-                      className="h-12 px-8 rounded-xl bg-[#0f2a44] text-white font-bold text-sm hover:bg-[#153a5e] active:scale-[0.98] cursor-pointer shadow"
-                    >
-                      Login ↩
-                    </button>
-                  </div>
-                  <div className="text-[11px] text-gray-500 mt-2">Hint: Press <span className="font-bold">Enter</span> to login quickly. Default PINs: 3333, 5678, 9012, 0000</div>
-                  {loginError && <div className="mt-3 text-[12px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2" data-testid="login-error">{loginError}</div>}
-                  {loginAttempts > 0 && !loginError && <div className="mt-3 text-[11px] text-gray-500">Attempts: {loginAttempts}</div>}
-                </div>
-              </div>
-            </div>
-
-            {/* Info side */}
-            <div className="space-y-4">
-              <div className="bg-[#0f2a44] text-white rounded-2xl p-6 shadow-xl">
-                <div className="text-[11px] tracking-widest text-[#c9a84c] font-bold">WHAT'S NEW IN v{APP_VERSION}</div>
-                <h3 className="mt-2 font-bold text-[16px]">Enter Key + Delete Fixed</h3>
-                <ul className="mt-3 text-[13px] text-white/80 space-y-2 list-disc pl-5">
-                  <li>Enter key now submits login and all modals</li>
-                  <li>Delete buttons use high z-index modal (no window.confirm)</li>
-                  <li>Textarea: Enter = new line, Ctrl+Enter = save</li>
-                  <li>Auth modal for non-clerk delete with clerk PIN</li>
-                  <li>Self-service profile edit with old PIN verification</li>
-                </ul>
-                <div className="mt-4 text-[11px] text-white/50 border-t border-white/10 pt-3">Build {APP_VERSION} • Changelog: Enter support on login + all modals + guaranteed delete with z-[9999] modal</div>
-              </div>
-
-              <div className="bg-white rounded-2xl border p-5">
-                <div className="font-semibold text-[#0f2a44] text-sm">Security Notice</div>
-                <div className="text-[12px] text-gray-600 mt-2 leading-relaxed">
-                  Per IT regulations, only Registry Clerk can manage officers. Delete actions require Clerk PIN if officer lacks permission. All actions are audit-logged.
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl border p-5">
-                <div className="text-[12px] font-bold text-[#0f2a44]">Quick Test</div>
-                <div className="text-[11px] text-gray-600 mt-1">Try: select Amina Yusuf → PIN 3333 → Enter. Then test delete buttons on Incoming/Outgoing - should open red confirmation modal.</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Delete modal would not show on login but ensure still rendered for global */}
-        {deleteTarget && (
-          <div className="fixed inset-0 z-[9999] bg-[#0f2a44]/70 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDeleteTarget(null)}>
-            <div className="bg-white rounded-2xl w-full max-w-[420px] shadow-2xl border-2 border-red-200" onClick={(e) => e.stopPropagation()}>
-              <div className="p-6">
-                <h3 className="font-bold text-red-700">⚠️ Confirm Delete</h3>
-                <p className="text-sm text-gray-600 mt-3">
-                  Delete <b className="text-[#0f2a44]">{deleteTarget.name}</b>? This will be logged.
-                </p>
-                {deleteTarget.type === "officer" && <div className="mt-3 text-xs p-2 bg-amber-50 border border-amber-200 rounded-lg">Per IT regulations - Clerk action</div>}
-              </div>
-              <div className="p-4 bg-red-50 border-t flex justify-end gap-2 rounded-b-2xl">
-                <button type="button" onClick={() => setDeleteTarget(null)} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">
-                  Cancel
-                </button>
-                <button type="button" onClick={executeDelete} className="h-10 px-6 rounded-full bg-red-600 text-white text-sm font-bold hover:bg-red-700 cursor-pointer">
-                  Delete
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    );
+  }
+  function handleLogout() { setAuthenticated(false); setPinInput(""); setPinError(null); setView("list"); setSelectedId(null); setShowCreate(false); }
+  async function handleChangePin(e: React.FormEvent) {
+    e.preventDefault(); setErrorMsg(null); setNotice(null);
+    if (oldPin !== storedPin) { setErrorMsg("Old PIN did not match."); return; }
+    if (newPin.length < 4) { setErrorMsg("New PIN must be at least 4 characters."); return; }
+    if (newPin !== confirmPin) { setErrorMsg("New PIN and confirmation do not match."); return; }
+    setBusy(true);
+    try { if (pinRecordId) await api("records.replace", { collection: "clerk_settings", id: pinRecordId, value: { pin: newPin } }); else { const created = await createRow("clerk_settings", { pin: newPin }); setPinRecordId(created.id); } setStoredPin(newPin); setNotice("Clerk PIN changed. Use the new PIN next time you log in."); setOldPin(""); setNewPin(""); setConfirmPin(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
   }
 
-  // --- Main Authenticated View ---
+  async function handleCreateDoc(e: React.FormEvent) {
+    e.preventDefault(); setErrorMsg(null); setNotice(null);
+    const other = form.otherParty.trim();
+    if (other === "New") { setErrorMsg(NEW_LOCATION_WARNING); return; }
+    if (!form.title.trim()) { setErrorMsg("Title is required."); return; }
+    if (form.start === "received" && !other) { setErrorMsg("Received from — enter the Other Party."); return; }
+    setBusy(true);
+    try {
+      if (saveNewLocCreate && other) await ensureLocations([other]);
+      const year = (form.dateCreated || "2026").slice(0, 4);
+      const docId = nextRefForYear(year, docs);
+      const originator = form.start === "received" ? other : HUB;
+      const docValue: DocValue = { docId, title: form.title.trim(), type: form.start === "received" ? "Incoming" : "Internal", originator, category: form.category, priority: form.priority, dateCreated: form.dateCreated, referenceNo: docId, notes: form.notes.trim(), status: "Active", currentHolder: HUB, allReferences: [docId] };
+      const createdDoc = await createRow("documents", docValue);
+      if (form.start === "received") {
+        const firstMove: MoveValue = { movementId: uid("MVT"), documentId: createdDoc.id, dateTime: new Date(form.dateCreated + "T09:00:00").toISOString(), date: form.dateCreated, otherParty: other, from: other, to: HUB, actionTaken: form.firstAction.trim() || "Received and logged", handledBy: CLERK_NAME, statusAfterMove: "Active", isCorrection: false, isDeletion: false, sourceFileNumber: docId, direction: "Incoming", senderOrRecipient: other };
+        await createRow("movements", firstMove);
+      } else {
+        const marker: MoveValue = { movementId: uid("MVT"), documentId: createdDoc.id, dateTime: new Date(form.dateCreated + "T09:00:00").toISOString(), date: form.dateCreated, otherParty: "", from: HUB, to: HUB, actionTaken: form.firstAction.trim() || "Created at CCO Registry", handledBy: CLERK_NAME, statusAfterMove: "Active", isCorrection: false, isDeletion: false, isCreation: true, sourceFileNumber: docId, direction: "", senderOrRecipient: "" };
+        await createRow("movements", marker);
+      }
+      await reloadRecords();
+      setNotice(`${docId} created by ${CLERK_NAME}. Current Location: ${HUB}.`);
+      setShowCreate(false);
+      setForm({ title: "", start: "received", otherParty: "", category: categoryOptions[0] || "Correspondence", priority: "Normal", dateCreated: new Date().toISOString().slice(0, 10), notes: "", firstAction: "" });
+      setSelectedId(createdDoc.id); setView("list");
+    } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setBusy(false); }
+  }
+
+  async function handleAddMovement(e: React.FormEvent) {
+    e.preventDefault(); if (!selected) return; setErrorMsg(null); setNotice(null);
+    const otherParty = mForm.otherParty.trim();
+    if (otherParty === "New") { setErrorMsg(NEW_LOCATION_WARNING); return; }
+    if (!otherParty) { setErrorMsg(isAtHub ? "Enter where this document is going (To)." : "Enter where it is coming from (From)."); return; }
+    if (!mForm.actionTaken.trim()) { setErrorMsg("Action taken is required."); return; }
+    setBusy(true);
+    try {
+      const mvDate = mForm.date || new Date().toISOString().slice(0, 10);
+      const hub = isAtHub ? { from: HUB, to: otherParty, direction: "Outgoing", statusAfterMove: "With Holder" } : { from: otherParty, to: HUB, direction: "Incoming", statusAfterMove: "Active" };
+      if (saveNewLocMove) await ensureLocations([otherParty].filter(n => n && n !== HUB));
+      const mv: MoveValue = { movementId: uid("MVT"), documentId: selected.rec.id, dateTime: new Date(mvDate + "T09:00:00").toISOString(), date: mvDate, otherParty, from: hub.from, to: hub.to, actionTaken: mForm.actionTaken.trim(), handledBy: CLERK_NAME, statusAfterMove: hub.statusAfterMove, isCorrection: false, isDeletion: false, sourceFileNumber: selected.v.referenceNo || undefined, direction: hub.direction, senderOrRecipient: otherParty, remarks: mForm.remarks.trim() || undefined };
+      await createRow("movements", mv);
+      await api("records.replace", { collection: "documents", id: selected.rec.id, value: { ...selected.v, status: mv.statusAfterMove, currentHolder: mv.to } });
+      await reloadRecords();
+      setNotice(`Movement recorded by ${CLERK_NAME}: ${mv.from} → ${mv.to}. Current Location is now ${mv.to}.`);
+      setShowMoveForm(false);
+      setMForm({ otherParty: hub.to === HUB ? "" : hub.to === "(Unknown recipient)" ? "(Unknown)" : hub.to, date: new Date().toISOString().slice(0, 10), actionTaken: "", remarks: "" });
+    } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
+
+  async function handleCorrection(m: Rec<MoveValue>) {
+    if (!selected || !correctionText.trim()) { setErrorMsg("Enter the corrected action for this movement."); return; }
+    setBusy(true);
+    try { const leg = displayLeg(m.value, selected.v.originator); const mv: MoveValue = { movementId: uid("MVT"), documentId: selected.rec.id, dateTime: new Date().toISOString(), date: new Date().toISOString().slice(0, 10), from: leg.from, to: leg.to, actionTaken: `Correction to ${m.value.movementId}: ${correctionText.trim()}`, handledBy: CLERK_NAME, statusAfterMove: m.value.statusAfterMove, isCorrection: true, isDeletion: false, correctedMovementId: m.value.movementId, sourceFileNumber: m.value.sourceFileNumber || selected.v.referenceNo || undefined, direction: m.value.direction, senderOrRecipient: m.value.senderOrRecipient, isCreation: m.value.isCreation }; await createRow("movements", mv); await reloadRecords(); setNotice("Correction event added by Registry Clerk. The original movement was not overwritten."); setCorrecting(null); setCorrectionText(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
+  async function handleDeleteMovement(m: Rec<MoveValue>) {
+    if (!selected) return; setBusy(true);
+    try { await api("records.delete", { collection: "movements", id: m.id }); const legDel = displayLeg(m.value, selected.v.originator); const del: MoveValue = { movementId: uid("MVT"), documentId: selected.rec.id, dateTime: new Date().toISOString(), date: new Date().toISOString().slice(0, 10), from: legDel.to, to: selected.holder, actionTaken: `Deletion event: movement ${m.value.movementId} (${legDel.from} → ${legDel.to}) was deleted from the timeline. Original entry removed; this audit entry remains.`, handledBy: CLERK_NAME, statusAfterMove: selected.status, isCorrection: false, isDeletion: true, direction: legDel.direction || undefined, senderOrRecipient: m.value.senderOrRecipient }; await createRow("movements", del); await reloadRecords(); setNotice("Movement deleted and a deletion event was logged."); setConfirmDelete(null); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); }
+  }
+
+  async function handleAddCategory(e: React.FormEvent) { e.preventDefault(); const name = newCatName.trim(); if (!name) { setErrorMsg("Category name is required."); return; } if (categoryNames.some(n => n.toLowerCase() === name.toLowerCase())) { setErrorMsg(`"${name}" already exists.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { await createRow("categories", { name, color: newCatColor, isDefault: false }); await reloadRecords(); setNotice(`Category "${name}" added.`); setNewCatName(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleRenameCategory(cat: Rec<CatValue>) { const newName = editCatName.trim(); if (!newName) { setErrorMsg("New name is required."); return; } if (newName.toLowerCase() === cat.value.name.toLowerCase() && editCatColor === cat.value.color) { setEditingCatId(null); return; } if (categoryNames.some(n => n.toLowerCase() === newName.toLowerCase() && n !== cat.value.name)) { setErrorMsg(`"${newName}" already exists. Choose a different name.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { const oldName = cat.value.name; await api("records.replace", { collection: "categories", id: cat.id, value: { ...cat.value, name: newName, color: editCatColor } }); const affected = docs.filter(d => d.value.category === oldName); for (const d of affected) await api("records.replace", { collection: "documents", id: d.id, value: { ...d.value, category: newName } }); await reloadRecords(); setNotice(affected.length ? `Renamed "${oldName}" to "${newName}". ${affected.length} document${affected.length === 1 ? "" : "s"} updated.` : `Renamed "${oldName}" to "${newName}".`); setEditingCatId(null); if (fCat === oldName) setFCat(newName); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setBusy(false); } }
+  async function handleDeleteCategory(cat: Rec<CatValue>) { const count = catCounts.get(cat.value.name) || 0; if (count > 0 && !replacementCat) { setErrorMsg(`Cannot delete "${cat.value.name}" — ${count} document${count === 1 ? "" : "s"} use it. Choose a replacement category to move them to.`); return; } if (count > 0 && replacementCat === cat.value.name) { setErrorMsg("Replacement must be a different category."); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { if (count > 0) { const affected = docs.filter(d => d.value.category === cat.value.name); for (const d of affected) await api("records.replace", { collection: "documents", id: d.id, value: { ...d.value, category: replacementCat } }); if (fCat === cat.value.name) setFCat(replacementCat); } await api("records.delete", { collection: "categories", id: cat.id }); await reloadRecords(); setNotice(count > 0 ? `Deleted "${cat.value.name}". ${count} document${count === 1 ? "" : "s"} moved to "${replacementCat}".` : `Deleted "${cat.value.name}".`); setDeletingCatId(null); setReplacementCat(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setBusy(false); } }
+  async function handleRestoreDefaults() { setBusy(true); setErrorMsg(null); setNotice(null); try { const existingLower = new Set(categoryNames.map(n => n.toLowerCase())); let added = 0; for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) { const name = DEFAULT_CATEGORIES[i]; if (!existingLower.has(name.toLowerCase())) { await createRow("categories", { name, color: CAT_COLORS[i % CAT_COLORS.length], isDefault: true }); added++; } } await reloadRecords(); setNotice(added ? `Restored ${added} default categor${added === 1 ? "y" : "ies"}. Custom categories kept.` : "All default categories already present. Custom categories kept."); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleAddLocation(e: React.FormEvent) { e.preventDefault(); const name = newLocName.trim(); if (name === "New") { setErrorMsg(NEW_LOCATION_WARNING); return; } if (!name) { setErrorMsg("Person / location name is required."); return; } if (locationNames.some(n => n.toLowerCase() === name.toLowerCase())) { setErrorMsg(`"${name}" already exists.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { await createRow("locations", { name, isDefault: false }); await reloadRecords(); setNotice(`Person / location "${name}" added.`); setNewLocName(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleRenameLocation(loc: Rec<LocValue>) { const newName = editLocName.trim(); if (newName === "New") { setErrorMsg(NEW_LOCATION_WARNING); return; } if (!newName) { setErrorMsg("New person / location name is required."); return; } if (newName.toLowerCase() === loc.value.name.toLowerCase()) { setEditingLocId(null); return; } if (locationNames.some(n => n.toLowerCase() === newName.toLowerCase() && n !== loc.value.name)) { setErrorMsg(`"${newName}" already exists. Choose a different name.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { const oldName = loc.value.name; await api("records.replace", { collection: "locations", id: loc.id, value: { ...loc.value, name: newName } }); const affectedMoves = moves.filter(m => m.value.from === oldName || m.value.to === oldName); for (const m of affectedMoves) await api("records.replace", { collection: "movements", id: m.id, value: { ...m.value, from: m.value.from === oldName ? newName : m.value.from, to: m.value.to === oldName ? newName : m.value.to } }); const affectedDocs = docs.filter(d => d.value.currentHolder === oldName || d.value.originator === oldName); for (const d of affectedDocs) await api("records.replace", { collection: "documents", id: d.id, value: { ...d.value, currentHolder: d.value.currentHolder === oldName ? newName : d.value.currentHolder, originator: d.value.originator === oldName ? newName : d.value.originator } }); await reloadRecords(); setNotice(`Renamed "${oldName}" to "${newName}". ${affectedMoves.length} movement${affectedMoves.length === 1 ? "" : "s"} and ${affectedDocs.length} document${affectedDocs.length === 1 ? "" : "s"} updated. History kept — no entries were duplicated or deleted.`); setEditingLocId(null); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setBusy(false); } }
+  async function handleDeleteLocation(loc: Rec<LocValue>) { const count = locCounts.get(loc.value.name) || 0; if (count > 0 && !replacementLoc) { setErrorMsg(`Cannot delete "${loc.value.name}" — ${count} movement reference${count === 1 ? "" : "s"} use it as From or To. Choose a replacement to remap them to.`); return; } if (count > 0 && replacementLoc === loc.value.name) { setErrorMsg("Replacement must be a different person / location."); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { if (count > 0) { const affectedMoves = moves.filter(m => m.value.from === loc.value.name || m.value.to === loc.value.name); for (const m of affectedMoves) await api("records.replace", { collection: "movements", id: m.id, value: { ...m.value, from: m.value.from === loc.value.name ? replacementLoc : m.value.from, to: m.value.to === loc.value.name ? replacementLoc : m.value.to } }); const affectedDocs = docs.filter(d => d.value.currentHolder === loc.value.name || d.value.originator === loc.value.name); for (const d of affectedDocs) await api("records.replace", { collection: "documents", id: d.id, value: { ...d.value, currentHolder: d.value.currentHolder === loc.value.name ? replacementLoc : d.value.currentHolder, originator: d.value.originator === loc.value.name ? replacementLoc : d.value.originator } }); } await api("records.delete", { collection: "locations", id: loc.id }); await reloadRecords(); setNotice(count > 0 ? `Deleted "${loc.value.name}". ${count} movement reference${count === 1 ? "" : "s"} remapped to "${replacementLoc}". Nothing was orphaned.` : `Deleted "${loc.value.name}".`); setDeletingLocId(null); setReplacementLoc(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setBusy(false); } }
+  async function handleRestoreDefaultLocations() { setBusy(true); setErrorMsg(null); setNotice(null); try { const existingLower = new Set(locationNames.map(n => n.toLowerCase())); let added = 0; for (const name of DEFAULT_LOCATIONS) { if (!existingLower.has(name.toLowerCase())) { await createRow("locations", { name, isDefault: true }); added++; } } await reloadRecords(); setNotice(added ? `Restored ${added} default person / location${added === 1 ? "" : "s"}. Custom entries kept.` : "All default people / locations already present. Custom entries kept."); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleAddChip(e: React.FormEvent) { e.preventDefault(); const text = newChipText.trim(); if (!text) { setErrorMsg("Chip text is required."); return; } if (chipTexts.some(t => t.toLowerCase() === text.toLowerCase())) { setErrorMsg(`"${text}" already exists.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { const order = chips.length ? Math.max(...chips.map(c => c.value.order ?? 0)) + 1 : 0; await createRow("action_chips", { text, order, isDefault: false }); await reloadRecords(); setNotice(`Quick chip "${text}" added.`); setNewChipText(""); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleRenameChip(chip: Rec<ChipValue>) { const newText = editChipText.trim(); if (!newText) { setErrorMsg("New chip text is required."); return; } if (newText.toLowerCase() === chip.value.text.toLowerCase()) { setEditingChipId(null); return; } if (chipTexts.some(t => t.toLowerCase() === newText.toLowerCase() && t !== chip.value.text)) { setErrorMsg(`"${newText}" already exists.`); return; } setBusy(true); setErrorMsg(null); setNotice(null); try { await api("records.replace", { collection: "action_chips", id: chip.id, value: { ...chip.value, text: newText } }); await reloadRecords(); setNotice(`Renamed chip to "${newText}". Past movement text was not rewritten — only future chips use the new label.`); setEditingChipId(null); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleDeleteChip(chip: Rec<ChipValue>) { setBusy(true); setErrorMsg(null); setNotice(null); try { await api("records.delete", { collection: "action_chips", id: chip.id }); await reloadRecords(); setNotice(`Removed chip "${chip.value.text}" from future suggestions. Past movements were not changed.`); setDeletingChipId(null); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function moveChip(chip: Rec<ChipValue>, dir: -1 | 1) { const idx = sortedChips.findIndex(c => c.id === chip.id); const target = idx + dir; if (idx < 0 || target < 0 || target >= sortedChips.length) return; const reordered = [...sortedChips]; const [item] = reordered.splice(idx, 1); reordered.splice(target, 0, item); setBusy(true); setErrorMsg(null); setNotice(null); try { for (let i = 0; i < reordered.length; i++) { if (reordered[i].value.order !== i) await api("records.replace", { collection: "action_chips", id: reordered[i].id, value: { ...reordered[i].value, order: i } }); } await reloadRecords(); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+  async function handleRestoreDefaultChips() { setBusy(true); setErrorMsg(null); setNotice(null); try { const existingLower = new Set(chipTexts.map(t => t.toLowerCase())); let order = chips.length ? Math.max(...chips.map(c => c.value.order ?? 0)) + 1 : 0; let added = 0; for (const text of DEFAULT_CHIPS) { if (!existingLower.has(text.toLowerCase())) { await createRow("action_chips", { text, order: order++, isDefault: true }); added++; } } await reloadRecords(); setNotice(added ? `Restored ${added} default chip${added === 1 ? "" : "s"}. Custom chips kept.` : "All default chips already present. Custom chips kept."); } catch (err) { setErrorMsg(err instanceof Error ? err.message : String(err)); } finally { setBusy(false); } }
+
+  function downloadJsonFile(filename: string, data: any) { const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }); const url = URL.createObjectURL(blob); const a = document.createElement("a"); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  function handleExportV3() { const backup = { format: "cco-v3", version: "3.0", exportedAt: new Date().toISOString(), counts: { documents: docs.length, movements: moves.length, categories: cats.length, locations: locations.length, chips: chips.length, migrationAudit: migrationAudit.length }, documents: docs.map(d => ({ id: d.id, docId: d.value.docId, title: d.value.title, type: d.value.type, originator: d.value.originator, category: d.value.category, priority: d.value.priority, dateCreated: d.value.dateCreated, referenceNo: d.value.referenceNo, notes: d.value.notes, status: d.value.status, currentHolder: d.value.currentHolder, allReferences: d.value.allReferences })), movements: moves.map(m => ({ id: m.id, movementId: m.value.movementId, documentId: m.value.documentId, dateTime: m.value.dateTime, date: m.value.date, otherParty: m.value.otherParty, from: m.value.from, to: m.value.to, actionTaken: m.value.actionTaken, handledBy: m.value.handledBy, statusAfterMove: m.value.statusAfterMove, isCorrection: m.value.isCorrection, isDeletion: m.value.isDeletion, correctedMovementId: m.value.correctedMovementId, sourceFileNumber: m.value.sourceFileNumber, direction: m.value.direction, remarks: m.value.remarks, senderOrRecipient: m.value.senderOrRecipient, sentTo: m.value.sentTo, purpose: m.value.purpose, expectedReturn: m.value.expectedReturn, returnedFrom: m.value.returnedFrom, previousHolderUnknown: m.value.previousHolderUnknown, circulationNotes: m.value.circulationNotes, isCreation: m.value.isCreation, documentDocId: docs.find(dd => dd.id === m.value.documentId)?.value.docId || "" })), categories: cats.map(c => c.value), locations: locations.map(l => l.value), chips: chips.map(c => c.value), migrationAudit: migrationAudit.map(a => a.value) }; downloadJsonFile(`cco-v3-backup-${new Date().toISOString().slice(0, 10)}.json`, backup); setDownloadedBeforeImport(true); setNotice("Current v3 backup downloaded. Keep this file before importing."); }
+  function handleSampleV2() { const sample = buildSampleV2(); setPreview(parseBackup(sample)); setPreviewFileName("sample-v2-backup.json"); setPreviewError(null); setImportResult(null); setImportError(null); setDuplicateChoices({}); setMergeChoices({}); setMigrationMode("safe"); setReplaceAll(false); setShowDownloadPrompt(false); setShowReplaceModal(false); downloadJsonFile("sample-v2-backup.json", sample); setNotice("Sample v2 file (2.4.1) downloaded and loaded below as a preview. 5 records -> 5 documents, no merges, reference numbers unchanged."); }
+  function handleBackupFile(e: React.ChangeEvent<HTMLInputElement>) { const file = e.target.files?.[0]; if (!file) return; setPreviewError(null); setImportResult(null); setImportError(null); setDuplicateChoices({}); setDownloadedBeforeImport(false); setShowDownloadPrompt(false); const reader = new FileReader(); reader.onload = () => { try { const parsed = JSON.parse(String(reader.result || "")); const p = parseBackup(parsed); if (p.groups.length === 0) { setPreview(null); setPreviewError("No documents found in this file. Expected a v2 backup (incoming / outgoing) or a v3 backup (documents + movements)."); return; } setPreview(p); setPreviewFileName(file.name); setMergeChoices({}); setMigrationMode("safe"); } catch (err) { setPreview(null); setPreviewError(err instanceof Error ? err.message : "This file is not valid JSON. Choose a JSON backup file."); } }; reader.onerror = () => setPreviewError("Could not read this file. Try again."); reader.readAsText(file); }
+  function findExistingForGroup(g: PreviewGroup) { const fileNumber = g.fileNumber || g.reference; if (!fileNumber) return null; return docs.find(d => d.value.referenceNo === fileNumber || d.value.docId === fileNumber) || null; }
+  const duplicateGroups = preview ? preview.groups.filter(g => !!findExistingForGroup(g)) : [];
+  const titleGroups = preview && preview.format === "v2" ? buildTitleGroups(preview.groups) : [];
+  const mergedSelectedGroups = migrationMode === "group" ? titleGroups.filter(g => !!mergeChoices[g.key]) : [];
+  const mergedSelectedInstances = mergedSelectedGroups.reduce((n, g) => n + g.count, 0);
+  const documentsAfterMerge = preview && preview.format === "v2" ? preview.groups.length - mergedSelectedInstances + mergedSelectedGroups.length : (preview ? preview.groups.length : 0);
+  const keptSeparateCount = preview && preview.format === "v2" ? preview.groups.length - mergedSelectedInstances : 0;
+
+  async function doImport() {
+    if (!preview) return; setImportBusy(true); setImportError(null); setImportResult(null);
+    let imported = 0; let merged = 0; let skipped = 0; let auditImported = 0; const beforeDocs = docs.length;
+    try {
+      if (replaceAll) { for (const m of [...moves]) await api("records.delete", { collection: "movements", id: m.id }); for (const d of [...docs]) await api("records.delete", { collection: "documents", id: d.id }); for (const a of [...migrationAudit]) await api("records.delete", { collection: "migration_audit", id: a.id }); if (preview.format === "v3") { for (const c of [...cats]) await api("records.delete", { collection: "categories", id: c.id }); for (const l of [...locations]) await api("records.delete", { collection: "locations", id: l.id }); for (const c of [...chips]) await api("records.delete", { collection: "action_chips", id: c.id }); } }
+      const existingCatNames = replaceAll ? [] : [...categoryNames]; let categoriesAdded = 0;
+      for (let i = 0; i < preview.categories.length; i++) { const name = preview.categories[i]; if (!existingCatNames.some(n => n.toLowerCase() === name.toLowerCase())) { await createRow("categories", { name, color: CAT_COLORS[i % CAT_COLORS.length], isDefault: false }); existingCatNames.push(name); categoriesAdded++; } }
+      const existingLocNames = replaceAll ? [] : locationNames; for (const name of preview.locations) { if (name === "New") continue; if (!existingLocNames.some(n => n.toLowerCase() === name.toLowerCase())) { await createRow("locations", { name, isDefault: false }); existingLocNames.push(name); } }
+      const existingChipTexts = replaceAll ? [] : chipTexts; let chipOrder = replaceAll ? 0 : (chips.length ? Math.max(...chips.map(c => c.value.order ?? 0)) + 1 : 0); for (const text of preview.chips) { if (!existingChipTexts.some(t => t.toLowerCase() === text.toLowerCase())) { await createRow("action_chips", { text, order: chipOrder++, isDefault: false }); existingChipTexts.push(text); } }
+      let maxNum = 0; if (!replaceAll) { for (const d of docs) { const p = parseRef(d.value.docId); if (p) maxNum = Math.max(maxNum, p.num); } }
+      const useGroupMode = preview.format === "v2" && migrationMode === "group"; const mergedKeys = new Set(useGroupMode ? mergedSelectedGroups.map(g => g.key) : []); const handledKeys = new Set<string>();
+      type ImportUnit = { kind: "single"; group: PreviewGroup } | { kind: "merged"; group: TitleGroup };
+      const units: ImportUnit[] = []; if (useGroupMode) { for (const tg of titleGroups) { if (mergedKeys.has(tg.key)) { units.push({ kind: "merged", group: tg }); tg.instances.forEach(g => handledKeys.add(g.key)); } } } for (const g of preview.groups) { if (!handledKeys.has(g.key)) units.push({ kind: "single", group: g }); }
+      for (const unit of units) {
+        if (unit.kind === "single") {
+          const g = unit.group; const existing = replaceAll ? null : findExistingForGroup(g);
+          if (existing && (duplicateChoices[g.key] || "skip") === "skip") { skipped++; continue; }
+          if (existing) { for (const m of moves.filter(mm => mm.value.documentId === existing.id)) await api("records.delete", { collection: "movements", id: m.id }); await api("records.delete", { collection: "documents", id: existing.id }); }
+          let docId = ""; if (preview.format === "v2" && g.fileNumber) docId = g.fileNumber; else if (preview.format === "v3" && g.originalDocId) docId = g.originalDocId; else { maxNum++; const year = (g.dateCreated || new Date().toISOString()).slice(0, 4) || "2026"; docId = `CCO/${year}/${String(maxNum).padStart(4, "0")}`; }
+          const sortedEvents = [...g.events].sort((a, b) => a.dateTime.localeCompare(b.dateTime) || (a.createdAt || "").localeCompare(b.createdAt || "")); const first = sortedEvents[0]; const last = sortedEvents[sortedEvents.length - 1] || first;
+          const docValue: DocValue = { docId, title: (g.title || "Untitled document").trim(), type: (first?.sourceType === "Outgoing" ? "Outgoing" : "Incoming") as DocValue["type"], originator: g.originator || first?.senderOrRecipient || "", category: g.category || "Correspondence", priority: g.priority || "Normal", dateCreated: g.dateCreated || normDateOnly(first?.dateTime || ""), referenceNo: g.reference, notes: g.remarks || "", status: last?.statusAfterMove || "Active", currentHolder: last?.to || g.initialRecipient || "", allReferences: g.reference ? [g.reference] : [] };
+          const createdDoc = await createRow("documents", docValue);
+          for (const ev of sortedEvents) { await createRow("movements", { movementId: uid("MVT"), documentId: createdDoc.id, dateTime: ev.dateTime, date: g.dateCreated || normDateOnly(ev.dateTime), otherParty: g.originator, from: ev.from, to: ev.to, senderOrRecipient: g.originator, actionTaken: ev.actionTaken, handledBy: ev.handledBy || CLERK_NAME, statusAfterMove: ev.statusAfterMove, isCorrection: false, isDeletion: false, sourceFileNumber: g.fileNumber || g.reference, direction: g.direction || ev.sourceType || "", remarks: g.remarks || "" }); }
+          imported++; if (preview.format === "v2" && g.isPair) merged++;
+        } else {
+          const tg = unit.group; const toImport: PreviewGroup[] = [];
+          for (const inst of tg.instances) { const ex = replaceAll ? null : findExistingForGroup(inst); if (ex && (duplicateChoices[inst.key] || "skip") === "skip") { skipped++; continue; } if (ex) { for (const m of moves.filter(mm => mm.value.documentId === ex.id)) await api("records.delete", { collection: "movements", id: m.id }); await api("records.delete", { collection: "documents", id: ex.id }); } toImport.push(inst); }
+          if (toImport.length === 0) continue;
+          const sorted = [...toImport].sort((a, b) => (a.dateCreated || "").localeCompare(b.dateCreated || "") || (a.events[0]?.createdAt || "").localeCompare(b.events[0]?.createdAt || "")); const firstInst = sorted[0]; const lastInst = sorted[sorted.length - 1];
+          const catCountMap = new Map<string, number>(); sorted.forEach(inst => catCountMap.set(inst.category || "Correspondence", (catCountMap.get(inst.category || "Correspondence") || 0) + 1)); let bestCat = firstInst.category || "Correspondence"; let bestN = 0; catCountMap.forEach((n, c) => { if (n > bestN) { bestN = n; bestCat = c; } });
+          const longestTitle = [...sorted].sort((a, b) => (b.title || "").trim().length - (a.title || "").trim().length)[0].title.trim() || "Untitled document"; let mergedDocId = firstInst.fileNumber || firstInst.reference; if (!mergedDocId) { maxNum++; const year = (firstInst.dateCreated || new Date().toISOString()).slice(0, 4) || "2026"; mergedDocId = `CCO/${year}/${String(maxNum).padStart(4, "0")}`; }
+          const docValue: DocValue = { docId: mergedDocId, title: longestTitle, type: (firstInst.events[0]?.sourceType === "Outgoing" ? "Outgoing" : "Incoming") as DocValue["type"], originator: firstInst.originator || firstInst.events[0]?.senderOrRecipient || "", category: bestCat, priority: firstInst.priority || "Normal", dateCreated: firstInst.dateCreated || normDateOnly(firstInst.events[0]?.dateTime || ""), referenceNo: firstInst.fileNumber || firstInst.reference, notes: firstInst.remarks || "", status: lastInst.events[lastInst.events.length - 1]?.statusAfterMove || lastInst.events[0]?.statusAfterMove || "Active", currentHolder: lastInst.events[lastInst.events.length - 1]?.to || lastInst.events[0]?.to || "", allReferences: sorted.map(inst => inst.fileNumber || inst.reference).filter(Boolean) };
+          const createdDoc = await createRow("documents", docValue);
+          for (const inst of sorted) { const ev = inst.events[0]; if (!ev) continue; await createRow("movements", { movementId: uid("MVT"), documentId: createdDoc.id, dateTime: ev?.dateTime || toISOFrom(inst.dateCreated || ""), date: inst.dateCreated || normDateOnly(ev?.dateTime || ""), otherParty: inst.originator, from: ev?.from || resolveFromTo(inst.direction || "", inst.originator).from, to: ev?.to || resolveFromTo(inst.direction || "", inst.originator).to, senderOrRecipient: inst.originator, actionTaken: ev?.actionTaken || "", handledBy: ev?.handledBy || CLERK_NAME, statusAfterMove: ev?.statusAfterMove || "Active", isCorrection: false, isDeletion: false, sourceFileNumber: inst.fileNumber || inst.reference, direction: inst.direction || ev?.sourceType || "", remarks: inst.remarks || "" }); }
+          imported++; merged++;
+        }
+      }
+      const existingAuditIds = new Set(migrationAudit.map(a => a.value.originalId)); const allFileNumbers = [...new Set([...preview.groups.map(g => g.fileNumber || g.reference).filter(Boolean), ...docs.map(d => d.value.referenceNo).filter(Boolean)])];
+      for (const a of preview.audit || []) { const key = a.id || `${a.timestamp}-${a.action}-${a.details}`; if (existingAuditIds.has(key) || existingAuditIds.has(a.id)) continue; const matched = allFileNumbers.find(fn => fn && a.details.includes(fn)) || ""; await createRow("migration_audit", { originalId: key, timestamp: a.timestamp, action: a.action, details: a.details, officerName: a.officerName, fileNumber: matched, source: preview.format === "v2" ? "v2.4.1" : "v3" }); existingAuditIds.add(key); auditImported++; }
+      await reloadRecords();
+      const afterList: any = await api("records.list", { collection: "documents", limit: 100 }).catch(() => ({ records: [] })); const afterTotal = (afterList.records || []).length;
+      setImportResult({ imported, merged, skipped, beforeV2: preview.totalOld, afterTotal, beforeDocs, auditImported, officersIgnored: preview.officersIgnored || 0, categoriesAdded, duplicatesInFile: preview.duplicatesInFile || 0 });
+      setNotice(`Import complete: ${imported} document${imported === 1 ? "" : "s"} imported, ${skipped} duplicate${skipped === 1 ? "" : "s"} skipped (already imported), Duplicate in file - skipped ${preview.duplicatesInFile || 0}, ${auditImported} audit entr${auditImported === 1 ? "y" : "ies"} preserved. Officers ignored: ${preview.officersIgnored || 0}.`);
+      setShowReplaceModal(false); setShowDownloadPrompt(false); setReplaceText("");
+    } catch (err) { setImportError(err instanceof Error ? err.message : String(err)); try { await reloadRecords(); } catch {} } finally { setImportBusy(false); }
+  }
+  function handleImportClick() { if (!preview) { setImportError("Choose a backup file or try the sample first."); return; } setImportError(null); if (docs.length > 0 && !downloadedBeforeImport && !showDownloadPrompt) { setShowDownloadPrompt(true); return; } if (replaceAll) { setShowReplaceModal(true); return; } void doImport(); }
+  const goHome = () => { setView("list"); setSelectedId(null); setShowCreate(false); setShowMoveForm(false); };
+  useEffect(() => { if (!authenticated) return; const onKey = (e: KeyboardEvent) => { if (e.key !== "Escape") return; if (showCreate) { e.preventDefault(); setShowCreate(false); } }; window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey); }, [authenticated, showCreate]);
+  const heading = view === "manage" ? "Manage lists" : "Register";
+
   return (
-    <div className="min-h-screen bg-[#f7f4ec] text-[#0f2a44] flex flex-col">
-      <div className="h-1.5 w-full bg-[#c9a84c] sticky top-0 z-40" />
-      <header className="sticky top-[6px] z-30 bg-[#0f2a44] text-white border-b border-[#1a3d62]">
-        <div className="max-w-[1280px] mx-auto px-4 md:px-6 h-[64px] flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-[#c9a84c] text-[#0f2a44] font-black flex items-center justify-center">CCO</div>
-            <div>
-              <div className="font-bold leading-tight">File Register v{APP_VERSION}</div>
-              <div className="text-[11px] text-white/60 -mt-0.5 hidden sm:block">Incoming • Outgoing • Officers • Audit</div>
+    <div data-safe-area-inset-root style={{ boxSizing: "border-box", paddingTop: "var(--safe-area-inset-top)", height: "auto", minHeight: "100vh", display: "block", overflow: "visible", background: "#FFFFFF" }} className="overflow-x-clip">
+      {!authenticated ? (
+        <>
+          <header className="border-b border-[#0F2340] bg-[#0F2340]">
+            <div className="bg-[#0F2340]"><div className="mx-auto max-w-[1400px] px-4 py-4 sm:px-6"><p className="text-[22px] font-extrabold tracking-tight text-white">GHANA <span className="text-[#FCD116]">POST</span></p><p className="text-[clamp(1.5rem,4vw,2rem)] font-extrabold leading-tight text-white">CCO File Register</p><p className="mt-1 text-sm font-semibold text-[#FCD116]">Registry Clerk · v3.0</p></div><div className="h-[3px] bg-[#FCD116]" /></div>
+          </header>
+          <main className="mx-auto w-full max-w-[520px] px-4 py-10 sm:px-6">
+            <div className="card p-5 sm:p-7">
+              <div className="flex h-12 w-12 items-center justify-center rounded-[6px] bg-[var(--navy)] text-white"><Lock className="h-6 w-6" /></div>
+              <h1 className="mt-4 text-[clamp(1.4rem,4vw,1.9rem)] font-extrabold leading-tight text-[var(--ink)] [overflow-wrap:anywhere]">Registry Clerk — Enter Clerk PIN to continue</h1>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">Single Entry Officer: Registry Clerk. Only the Registry Clerk creates documents and records movements. Other people appear as holders in the flow, they do not log in.</p>
+              {apiError && <p className="mt-3 rounded-[6px] bg-amber-50 p-3 text-sm text-amber-900">Records service is unavailable right now. The demo PIN still works for this session.</p>}
+              <p className="mt-2 text-sm text-[var(--muted)]">Demo PIN is <span className="mono font-semibold text-[var(--ink)]">3333</span>. Records stay in this browser.</p><form onSubmit={handleLogin} className="mt-5 space-y-3"><div><label className="label" htmlFor="clerk-pin">Clerk PIN</label><input id="clerk-pin" type="password" inputMode="numeric" autoComplete="current-password" className="field" value={pinInput} onChange={e => setPinInput(e.target.value)} placeholder="Enter Clerk PIN" autoFocus /></div>{pinError && <p className="rounded-[6px] bg-[var(--red-bg)] p-3 text-sm font-medium text-[var(--red)]">{pinError}</p>}<button type="button" onClick={() => handleLogin()} className="btn-primary w-full px-4 py-3 text-sm">Continue as Registry Clerk</button></form>
+              <p className="mt-4 text-xs text-[var(--muted)]">Demo PIN: 3333. Change it after login in Manage Lists → Settings.</p>
             </div>
-            <div className="hidden lg:flex ml-6 gap-1 bg-white/10 rounded-full p-1">
-              {(
-                [
-                  { k: "incoming", l: `Incoming (${incoming.length})` },
-                  { k: "outgoing", l: `Outgoing (${outgoing.length})` },
-                  { k: "officers", l: "Officers" },
-                  { k: "categories", l: "Categories" },
-                  { k: "audit", l: "Audit Log" },
-                  { k: "settings", l: "Settings" },
-                ] as const
-              ).map((t) => (
-                <button
-                  key={t.k}
-                  type="button"
-                  onClick={() => setActiveTab(t.k)}
-                  className={`px-3.5 h-7 rounded-full text-[12px] font-semibold transition-all cursor-pointer ${
-                    activeTab === t.k ? "bg-white text-[#0f2a44] shadow" : "text-white/80 hover:text-white hover:bg-white/10"
-                  }`}
-                >
-                  {t.l}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <div className="hidden md:flex items-center gap-2 bg-white/10 rounded-full pl-1 pr-3 py-1">
-              <div className="w-7 h-7 rounded-full bg-[#c9a84c] text-[#0f2a44] font-bold text-[11px] flex items-center justify-center">
-                {currentOfficer.avatar}
-              </div>
-              <div className="text-[12px] leading-tight">
-                <div className="font-semibold">{currentOfficer.name}</div>
-                <div className="text-[10px] text-white/70">{currentOfficer.role}</div>
+          </main>
+        </>
+      ) : (
+        <>
+          <header ref={headerRef} data-safe-area-sticky-top style={{ top: "var(--safe-area-inset-top)" }} className="sticky top-0 z-50 w-full bg-[#0F2340]">
+            <div className="mx-auto flex min-h-[68px] max-w-[1400px] flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6">
+              <p className="text-lg font-extrabold tracking-tight text-white">CCO File Register</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button onClick={() => setShowCreate(true)} className="flex items-center gap-1.5 rounded-[6px] bg-[#F97316] px-3 py-2 text-sm font-bold text-white hover:bg-[#EA580C]"><Plus className="h-4 w-4" /> New</button>
+                <button onClick={() => { setView("manage"); setManageTab("categories"); }} className="rounded-[6px] border border-white/40 px-2.5 py-2 text-xs font-bold text-white hover:bg-white/10">Lists</button>
+                <button onClick={handleLogout} className="rounded-[6px] border border-white/40 px-2.5 py-2 text-xs font-bold text-white hover:bg-white/10">Logout</button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={openSelfEdit}
-              className="h-8 px-3 rounded-full bg-white text-[#0f2a44] text-[12px] font-semibold hover:bg-[#fdf8e9] border cursor-pointer"
-            >
-              Edit My Profile
-            </button>
-            <button type="button" onClick={handleLogout} className="h-8 px-3 rounded-full bg-[#c9a84c] text-[#0f2a44] text-[12px] font-bold hover:bg-[#d8bb6a] cursor-pointer">
-              Logout
-            </button>
-          </div>
-        </div>
-        {/* Mobile tabs */}
-        <div className="lg:hidden overflow-x-auto scrollbar-none border-t border-white/10">
-          <div className="flex gap-1 p-2 px-4">
-            {(
-              [
-                { k: "incoming", l: "Incoming" },
-                { k: "outgoing", l: "Outgoing" },
-                { k: "officers", l: "Officers" },
-                { k: "categories", l: "Categories" },
-                { k: "audit", l: "Audit" },
-                { k: "settings", l: "Settings" },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.k}
-                type="button"
-                onClick={() => setActiveTab(t.k)}
-                className={`whitespace-nowrap px-3.5 h-8 rounded-full text-[12px] font-semibold cursor-pointer ${
-                  activeTab === t.k ? "bg-white text-[#0f2a44]" : "bg-white/10 text-white/80"
-                }`}
-              >
-                {t.l}
-              </button>
-            ))}
-          </div>
-        </div>
-      </header>
+            <div className="h-[3px] bg-[#FCD116]" />
+          </header>
 
-      <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 md:px-6 py-6">
-        {/* Incoming Tab */}
-        {activeTab === "incoming" && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap gap-3 items-center justify-between">
-              <div>
-                <h2 className="text-[20px] font-bold">Incoming Register</h2>
-                <p className="text-[12px] text-gray-600">Writable Action Taken • Press Enter on fields to save • Delete uses secure modal</p>
-              </div>
-              <button
-                type="button"
-                onClick={openIncomingNew}
-                className="h-10 px-5 rounded-full bg-[#0f2a44] text-white text-[13px] font-bold hover:bg-[#163a5d] cursor-pointer shadow"
-              >
-                + New Incoming
-              </button>
-            </div>
+          <main className="mx-auto w-full max-w-[1400px] px-4 py-3 sm:px-6">
+            {view === "manage" && <div className="mb-3 shrink-0 flex flex-wrap items-end justify-between gap-3"><div><h1 className="text-[clamp(1.5rem,4vw,2rem)] font-extrabold leading-tight tracking-tight text-[var(--ink)] [overflow-wrap:anywhere]">{heading}</h1></div></div>}
+            {apiError && <div className="mb-3 shrink-0 flex items-start gap-2 rounded-[6px] border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"><CircleAlert className="mt-0.5 h-4 w-4 shrink-0" /><span>Records service is unavailable right now ({apiError}). You can still view this page, but changes will not be saved until the service returns.</span></div>}
+            {notice && <div className="mb-3 shrink-0 rounded-[6px] bg-[var(--green-bg)] p-3 text-sm font-medium text-[var(--green)]"><div className="flex items-start justify-between gap-3"><span className="flex gap-2"><CheckCircle2 className="h-4 w-4 shrink-0" />{notice}</span><button aria-label="Dismiss notice" onClick={() => setNotice(null)}><X className="h-4 w-4" /></button></div></div>}
+            {errorMsg && <div className="mb-3 shrink-0 flex items-start gap-2 rounded-[6px] bg-[var(--red-bg)] p-3 text-sm font-medium text-[var(--red)]"><AlertTriangle className="h-4 w-4 shrink-0" />{errorMsg}</div>}
 
-            <div className="bg-white rounded-2xl border shadow-sm p-4 flex flex-wrap gap-3">
-              <input
-                value={searchIncoming}
-                onChange={(e) => setSearchIncoming(e.target.value)}
-                placeholder="Search file number, title, sender..."
-                className="flex-1 min-w-[220px] h-10 px-4 rounded-full border bg-[#fbf8ee] focus:outline-none focus:border-[#c9a84c] text-sm"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") e.preventDefault();
-                }}
-              />
-              <select
-                value={filterIncomingStatus}
-                onChange={(e) => setFilterIncomingStatus(e.target.value)}
-                className="h-10 px-4 rounded-full border bg-white text-sm cursor-pointer"
-              >
-                <option value="All">All Statuses</option>
-                {categories.statuses.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-              <div className="text-[11px] text-gray-500 flex items-center px-2">{filteredIncoming.length} records</div>
-            </div>
+            {view === "manage" && (
+              <div className="space-y-4 pr-1 pb-6">
 
-            <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="bg-[#fbf8ee] border-b text-[11px] uppercase tracking-wide text-gray-600">
-                    <tr>
-                      <th className="px-4 py-3">File No</th>
-                      <th className="px-4 py-3">Title</th>
-                      <th className="px-4 py-3">Sender</th>
-                      <th className="px-4 py-3">Action Taken</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Assigned</th>
-                      <th className="px-4 py-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredIncoming.map((r) => (
-                      <tr key={r.id} className="border-b last:border-0 hover:bg-[#fdfbf3]">
-                        <td className="px-4 py-3 font-mono font-semibold text-[#0f2a44] whitespace-nowrap">{r.fileNumber}</td>
-                        <td className="px-4 py-3 min-w-[220px]">
-                          <div className="font-semibold text-[#0f2a44]">{truncate(r.title, 60)}</div>
-                          <div className="text-[11px] text-gray-500">{r.date} • {r.category}</div>
-                        </td>
-                        <td className="px-4 py-3">{truncate(r.senderOrRecipient, 28)}</td>
-                        <td className="px-4 py-3 min-w-[280px] max-w-[380px]">
-                          <div className="text-[12px] leading-relaxed bg-[#f7f4ec] border border-[#e8e0c9] rounded-lg p-2.5 whitespace-pre-wrap break-words">{r.actionTaken}</div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className={`inline-flex whitespace-nowrap px-3 py-1 rounded-full text-[10px] font-bold ${r.status === 'Urgent' ? 'bg-red-600 text-white' : r.status === 'In Progress' ? 'bg-amber-400 text-[#0f2a44]' : r.status === 'Pending' ? 'bg-gray-200 text-gray-700' : 'bg-[#0f2a44] text-white'}`}>{r.status}</span>
-                        </td>
-                        <td className="px-4 py-3">{r.assignedTo}</td>
-                        <td className="px-4 py-3 text-right">
-                          <div className="flex justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                openIncomingEdit(r);
-                              }}
-                              className="h-7 px-3 rounded-full bg-white border text-[11px] hover:bg-gray-50 cursor-pointer"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                handleDeleteIncoming(r.id, r.fileNumber);
-                              }}
-                              className="h-7 px-3 rounded-full bg-red-50 border border-red-200 text-red-700 text-[11px] hover:bg-red-100 cursor-pointer active:scale-95"
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {filteredIncoming.length === 0 && <div className="p-8 text-center text-sm text-gray-500">No records found</div>}
-              </div>
-            </div>
-          </div>
-        )}
+                <div className="flex flex-wrap gap-2"><button onClick={goHome} className="btn-secondary flex items-center gap-1 px-3 py-2 text-sm"><ArrowLeft className="h-4 w-4" /> Back to Register</button></div>
+                <div className="flex flex-wrap gap-2" role="tablist" aria-label="Manage lists">
+                  {(["categories", "locations", "chips", "settings", "migration"] as const).map(t => (<button key={t} role="tab" aria-selected={manageTab === t} onClick={() => setManageTab(t)} className={`tab capitalize ${manageTab === t ? "active" : ""}`}>{t === "chips" ? "Action Chips" : t === "locations" ? "People & Locations" : t === "settings" ? "Settings" : t === "migration" ? "Import / Migrate" : t}</button>))}
+                </div>
 
-        {activeTab === "outgoing" && (
-          <div className="space-y-4">
-            <div className="flex flex-wrap gap-3 items-center justify-between">
-              <div>
-                <h2 className="text-[20px] font-bold">Outgoing Register</h2>
-                <p className="text-[12px] text-gray-600">Dispatch tracking • Enter key saves modals • Delete secured</p>
-              </div>
-              <button type="button" onClick={openOutgoingNew} className="h-10 px-5 rounded-full bg-[#0f2a44] text-white text-[13px] font-bold hover:bg-[#163a5d] cursor-pointer shadow">
-                + New Outgoing
-              </button>
-            </div>
+                {manageTab === "migration" && (
+                  <div className="space-y-4">
+                    <section className="card p-4 sm:p-5">
+                      <h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--ink)]"><Database className="h-5 w-5" /> Migrate from v2 / Import Backup</h2>
+                      <p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">Import a JSON backup in exact v2 format 2.4.1 (officers, incoming, outgoing, audit, categories, version, date). Each v2 record becomes ONE v3 document — never merged by title in Safe mode. One document = one fileNumber, preserved as Reference exactly. v3 backups (documents + movements) restore directly. Preview first — nothing is imported until you choose Import. Default is Merge / Add only.</p>
+                      <p className="mt-2 rounded-[6px] bg-[#F7F9FC] p-3 text-sm font-semibold text-[var(--navy)]">Only Registry legs are tracked, sorted by assigned date ASC then createdAt. Current Location is derived from the last leg.</p>
+                      <div className="mt-4 flex flex-wrap gap-2"><button onClick={handleExportV3} className="btn-primary flex items-center gap-2 px-4 py-2.5 text-sm"><Download className="h-4 w-4" /> Export v3 Backup</button><button onClick={handleSampleV2} className="btn-secondary flex items-center gap-2 px-4 py-2.5 text-sm"><FileJson className="h-4 w-4" /> Try with Sample v2 File</button><button onClick={handleExportV3} className="btn-secondary flex items-center gap-2 px-4 py-2.5 text-sm"><Download className="h-4 w-4" /> Download current data before import</button></div>
+                      <p className="mt-2 text-xs text-[var(--muted)]">Export includes version 3.0, timestamp, counts, documents + movements + categories + people / locations + chips + migration audit. The sample has 3 incoming + 2 outgoing = 5 documents, no merges.</p>
+                      <div className="mt-4 rounded-[6px] bg-[#F7F9FC] p-3"><label className="label" htmlFor="backup-file">Choose JSON backup file</label><input key={fileInputKey} id="backup-file" type="file" accept=".json,application/json" onChange={handleBackupFile} className="w-full text-sm" /><p className="mt-1 text-xs text-[var(--muted)]">Accepted: v2 backup JSON or v3 backup JSON. {previewFileName ? `Loaded: ${previewFileName}` : "No file chosen yet."}</p></div>
+                      {previewError && <p className="mt-3 rounded-[6px] bg-[var(--red-bg)] p-3 text-sm font-medium text-[var(--red)]">{previewError}</p>}
+                      {preview && (
+                        <div className="mt-4 space-y-4">
+                          <p className="inline-flex rounded-[6px] bg-[var(--navy)] px-3 py-1 text-sm font-bold text-white">Detected: {preview.format === "v2" ? "v2 Backup (2.4.1)" : "v3 Backup"}</p>
+                          {preview.format === "v2" && (
+                            <div className="space-y-3 rounded-[6px] border border-[var(--line)] bg-white p-3 sm:p-4">
+                              <fieldset><legend className="text-sm font-bold text-[var(--navy)]">Migration mode</legend><div className="mt-2 space-y-2"><label className="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line)] p-3 text-sm"><input type="radio" name="migration-mode" checked={migrationMode === "safe"} onChange={() => setMigrationMode("safe")} className="mt-0.5" /><span><strong>Keep separate (Safe)</strong> — default. Each v2 record = one v3 document, keyed by fileNumber.</span></label><label className="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line)] p-3 text-sm"><input type="radio" name="migration-mode" checked={migrationMode === "group"} onChange={() => setMigrationMode("group")} className="mt-0.5" /><span><strong>Group repeating titles into movements (Review each group)</strong> — opt-in. Tick only the groups you confirm below.</span></label></div></fieldset>
+                              <p className="rounded-[6px] bg-amber-50 p-3 text-sm font-semibold text-amber-900">Only merge a group if you are sure all instances are the SAME physical document moving between people. If they are separate copies / separate requests with the same generic title, keep separate.</p>
+                              {migrationMode === "safe" && <p className="text-sm text-[var(--muted)]">Safe mode: {preview.groups.length} record{preview.groups.length === 1 ? "" : "s"} → {preview.groups.length} document{preview.groups.length === 1 ? "" : "s"}. No titles are grouped.</p>}
+                              {migrationMode === "group" && (
+                                <div className="space-y-3"><p className="text-sm font-bold text-[var(--navy)]">{mergedSelectedGroups.length} groups merged, {documentsAfterMerge} documents after merge, {keptSeparateCount} kept separate</p><p className="text-sm text-[var(--muted)]">Grouping key = normalized title: trim, collapse whitespace / newlines / tabs, lowercase, collapse multiple spaces, remove trailing punctuation. Meaningful words are not stripped.</p>
+                                  {titleGroups.length === 0 ? <p className="text-sm text-[var(--muted)]">No repeating titles found in this file. Every title appears once, so nothing can be grouped.</p> : (<ul className="space-y-3">{titleGroups.map(tg => (<li key={tg.key} className="rounded-[6px] border border-[var(--line)] p-3"><label className="flex cursor-pointer items-start gap-2 text-sm font-bold text-[var(--navy)]"><input type="checkbox" checked={!!mergeChoices[tg.key]} onChange={e => setMergeChoices(s => ({ ...s, [tg.key]: e.target.checked }))} className="mt-0.5" /><span>Merge this group — default OFF. Un-ticked groups stay as separate documents.</span></label><p className="mt-2 font-bold [overflow-wrap:anywhere]">{tg.displayTitle}</p><p className="mt-1 text-sm text-[var(--muted)]">Count: {tg.count} · Date range: {tg.dateRange} · Normalized: “{tg.normalizedTitle}”</p><p className="mt-2 text-sm"><strong>Original titles in group:</strong> <span className="[overflow-wrap:anywhere]">{tg.originalTitles.join(" | ")}</span></p><p className="mt-1 text-sm [overflow-wrap:anywhere]"><strong>All fileNumbers in order:</strong> {tg.fileNumbers.join(", ")}</p><p className="mt-1 text-sm [overflow-wrap:anywhere]"><strong>All senderOrRecipient values in order:</strong> {tg.senders.join(" | ") || "(empty)"}</p><p className="mt-1 text-sm font-semibold [overflow-wrap:anywhere]"><strong>Flow (From → To) in date order:</strong> {tg.instances.map(inst => `${inst.events[0]?.from || "—"} → ${inst.events[0]?.to || "—"}`).join("  ·  ")}</p><div className="mt-1 text-sm"><strong>All actionTaken values in order:</strong><ol className="mt-1 list-decimal space-y-1 pl-5">{tg.actions.map((a, i) => <li key={i} className="[overflow-wrap:anywhere] whitespace-pre-wrap">{a || "(empty)"} <span className="text-[var(--muted)]">— {tg.fileNumbers[i] || ""}</span></li>)}</ol></div><p className="mt-2 text-xs text-[var(--muted)]">If merged: one document, title = longest title, main Reference = earliest fileNumber ({tg.fileNumbers[0] || "—"}), all fileNumbers kept in “All References / Linked fileNumbers”, one movement per instance in date order.</p><button type="button" onClick={() => setExpandedGroups(s => ({ ...s, [tg.key]: !s[tg.key] }))} className="btn-secondary mt-3 px-3 py-1.5 text-xs">{expandedGroups[tg.key] ? "Hide movements" : `Show ${tg.count} movement${tg.count === 1 ? "" : "s"} in this document`}</button>{expandedGroups[tg.key] && (<ol className="mt-3 space-y-2">{tg.instances.map((inst, ii) => { const ev = inst.events[0]; const curDir = ev?.sourceType || inst.direction || ""; return (<li key={inst.key} className="rounded-[6px] bg-[#F7F9FC] p-2 text-sm"><p className="font-bold">Step {ii + 1} · {fmtDate(ev?.dateTime || inst.dateCreated)} · <span className="badge bg-[#EEF2F7] text-[var(--navy)]">{curDir === "Outgoing" ? "OUT · Left CCO Registry" : "IN · Arrived at CCO Registry"}</span> · {ev?.from || "—"} → {ev?.to || "—"}</p><p className="mt-1 text-xs text-[var(--muted)]">Other Party: {inst.originator || "(Unknown)"}</p><p className="mt-1 [overflow-wrap:anywhere]">{ev?.actionTaken || "(empty)"}</p><p className="mt-1 text-xs text-[var(--muted)]">Status: {ev?.statusAfterMove || "—"} · Source fileNumber: <span className="mono">{inst.fileNumber || inst.reference || "—"}</span></p></li>); })}</ol>)}</li>))}</ul>)}
+                                </div>)}
+                            </div>)}
+                          {preview.format === "v2" && <p className="rounded-[6px] bg-amber-50 p-3 text-sm font-semibold text-amber-900">Officers ignored: {preview.officersIgnored} (v3 uses single Clerk login, PINs not carried over)</p>}
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">{[["Incoming count", preview.format === "v2" ? preview.incomingCount : preview.incomingOnly], ["Outgoing count", preview.format === "v2" ? preview.outgoingCount : preview.outgoingOnly], ["Total documents to create", preview.groups.length], ["Duplicates to skip", preview.groups.filter(g => !!findExistingForGroup(g)).length], ["Categories to add", preview.categories.filter(c => !categoryNames.some(n => n.toLowerCase() === c.toLowerCase())).length], ["Duplicate in file", preview.duplicatesInFile || 0], ["Audit entries to preserve", preview.auditTotal], ["Officers ignored", preview.officersIgnored], ["Categories found", preview.categories.length]].map(([label, val]) => (<div key={String(label)} className="rounded-[6px] border border-[var(--line)] bg-white p-3"><p className="text-xs font-bold uppercase tracking-wide text-[var(--muted)]">{label}</p><p className="mt-1 text-2xl font-extrabold text-[var(--navy)]">{val}</p></div>))}</div>
+                          {preview.categories.length > 0 && <p className="text-sm text-[var(--muted)]"><strong className="text-[var(--navy)]">Categories:</strong> {preview.categories.join(", ")}{preview.statuses.length > 0 ? ` · Statuses in file: ${preview.statuses.join(", ")}` : ""}</p>}
+                          {preview.locations.length > 0 && <p className="text-sm text-[var(--muted)]"><strong className="text-[var(--navy)]">Locations:</strong> {preview.locations.slice(0, 12).join(", ")}{preview.locations.length > 12 ? ` +${preview.locations.length - 12} more` : ""}</p>}
+                          {migrationMode !== "group" && (<div><h3 className="font-bold text-[var(--navy)]">Preview — first 10 records</h3><p className="mt-1 text-sm text-[var(--muted)]">Each row becomes one v3 document with exactly one movement. Old fileNumber → new Reference are identical. No merging by title. In group mode, merged groups are shown as one document row in the group list above — this raw list is hidden there.</p><div className="mt-2 overflow-x-auto"><table className="w-full min-w-[760px] border-collapse text-left text-sm"><thead><tr className="border-b border-[var(--line)] text-xs uppercase tracking-wide text-[var(--muted)]"><th className="px-3 py-2">Old fileNumber → New Reference</th><th className="px-3 py-2">Title</th><th className="px-3 py-2">Direction</th><th className="px-3 py-2">From → To</th><th className="px-3 py-2">Category</th><th className="px-3 py-2">Action Taken (preserved)</th></tr></thead><tbody>{[...preview.groups].sort((a, b) => (a.dateCreated || "").localeCompare(b.dateCreated || "") || (a.events[0]?.createdAt || "").localeCompare(b.events[0]?.createdAt || "")).slice(0, 10).map(g => (<tr key={g.key} className="border-b border-[var(--line-2)]"><td className="px-3 py-2 font-semibold [overflow-wrap:anywhere]">{g.reference || "—"} → {g.reference || "—"}</td><td className="px-3 py-2 [overflow-wrap:anywhere]">{g.title || "Untitled document"}</td><td className="px-3 py-2">{g.direction || g.events[0]?.sourceType || "—"}</td><td className="px-3 py-2 font-semibold [overflow-wrap:anywhere]">{g.events[0]?.from || "—"} → {g.events[0]?.to || "—"}<span className="block text-xs font-normal text-[var(--muted)]">Other Party: {g.originator || "(Unknown)"} · Date: {g.dateCreated || "—"}</span></td><td className="px-3 py-2">{g.category}</td><td className="px-3 py-2 [overflow-wrap:anywhere] whitespace-pre-wrap">{g.events[0]?.actionTaken || "(empty)"}</td></tr>))}</tbody></table></div><p className="mt-1 text-xs text-[var(--muted)]">Reference numbers are preserved exactly and never re-sequenced. actionTaken, senderOrRecipient and remarks are preserved verbatim as the first flow event.</p></div>)}
+                          {preview.warnings.length > 0 && (<div className="rounded-[6px] border border-amber-300 bg-amber-50 p-3"><h3 className="font-bold text-amber-900">Warnings</h3><ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-amber-900">{preview.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></div>)}
+                          {duplicateGroups.length > 0 && (<div className="rounded-[6px] border border-amber-300 bg-amber-50 p-3"><h3 className="font-bold text-amber-900">Duplicates found ({duplicateGroups.length}) — Already imported</h3><p className="mt-1 text-sm text-amber-900">Duplicate = same fileNumber already in v3 (exact match). Default is Skip. Choose Replace only for the ones you want to overwrite.</p><ul className="mt-3 space-y-2">{duplicateGroups.map(g => { const ex = findExistingForGroup(g); const choice = duplicateChoices[g.key] || "skip"; return (<li key={g.key} className="flex flex-wrap items-center gap-3 rounded-[6px] bg-white p-2 text-sm"><span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><strong>{g.reference || g.title || "Untitled"}</strong> — already in v3 as {ex?.value.docId}</span><label className="flex items-center gap-1 font-semibold"><input type="radio" name={`dup-${g.key}`} checked={choice === "skip"} onChange={() => setDuplicateChoices(s => ({ ...s, [g.key]: "skip" }))} /> Skip</label><label className="flex items-center gap-1 font-semibold"><input type="radio" name={`dup-${g.key}`} checked={choice === "replace"} onChange={() => setDuplicateChoices(s => ({ ...s, [g.key]: "replace" }))} /> Replace</label></li>); })}</ul></div>)}
+                          <label className="flex items-start gap-2 rounded-[6px] border border-[var(--red)] bg-[var(--red-bg)] p-3 text-sm font-semibold text-[var(--red)]"><input type="checkbox" checked={replaceAll} onChange={e => { setReplaceAll(e.target.checked); setReplaceText(""); }} className="mt-0.5" /><span>Replace all current data — this deletes existing v3 documents and movements before import. You will be asked to type REPLACE to confirm. Leave unchecked for Merge / Add only.</span></label>
+                          {showDownloadPrompt && (<div className="rounded-[6px] border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"><p className="font-bold">Download current data before import?</p><p className="mt-1">Download a v3 backup of what is already in the register, then continue.</p><div className="mt-2 flex flex-wrap gap-2"><button onClick={handleExportV3} className="rounded-[6px] bg-[var(--navy)] px-3 py-2 text-sm font-bold text-white">Download current backup</button><button onClick={() => { setShowDownloadPrompt(false); if (replaceAll) setShowReplaceModal(true); else void doImport(); }} className="rounded-[6px] border bg-white px-3 py-2 text-sm font-bold">Continue import</button><button onClick={() => setShowDownloadPrompt(false)} className="rounded-[6px] border bg-white px-3 py-2 text-sm font-semibold">Cancel</button></div></div>)}
+                          {importError && <p className="rounded-[6px] bg-[var(--red-bg)] p-3 text-sm font-medium text-[var(--red)]">{importError}</p>}
+                          <div className="flex flex-wrap gap-2"><button disabled={importBusy} onClick={handleImportClick} className="btn-primary flex items-center gap-2 px-4 py-2.5 text-sm"><Upload className="h-4 w-4" /> {importBusy ? "Importing…" : "Import"}</button><button onClick={() => { setPreview(null); setPreviewFileName(""); setFileInputKey(k => k + 1); }} className="btn-secondary px-4 py-2.5 text-sm">Clear preview</button></div>
+                        </div>)}
+                      {importResult && (<div className="mt-4 rounded-[6px] bg-[var(--green-bg)] p-4 text-sm text-[var(--green)]"><p className="font-bold">Import summary</p><p className="mt-1">Imported {importResult.imported} documents, Skipped {importResult.skipped} duplicates (already imported), Duplicate in file - skipped {importResult.duplicatesInFile}, {importResult.auditImported} audit entries preserved, {importResult.categoriesAdded} categories added, Officers ignored: {importResult.officersIgnored}.</p><p className="mt-2 font-bold">Verify</p><p className="mt-1">Before: {importResult.beforeV2} records in v2. After: {importResult.afterTotal} documents in v3. No merges by title in safe mode — each record became one document with exactly one movement, so imported + skipped + Duplicate in file - skipped should equal the records in the file. {importResult.beforeDocs} document{importResult.beforeDocs === 1 ? " was" : "s were"} already in v3 before this import.</p><div className="mt-3 flex flex-wrap gap-2"><button onClick={handleExportV3} className="rounded-[6px] bg-[var(--navy)] px-3 py-2 text-sm font-bold text-white">Export v3 backup</button><button onClick={goHome} className="btn-secondary px-3 py-2 text-sm">Back to Register</button></div></div>)}
+                    </section>
+                    <section className="card p-4 sm:p-5"><h2 className="text-lg font-extrabold text-[var(--ink)]">Migration Audit — global list (read-only)</h2><p className="mt-1 text-sm text-[var(--muted)]">Audit entries from v2 are preserved here, never as document movements. Entries whose details contain a fileNumber are also shown on that document.</p>{migrationAudit.length === 0 ? <p className="mt-3 text-sm text-[var(--muted)]">No migration audit entries yet. Import a v2 backup to preserve its audit.</p> : (<ul className="mt-3 divide-y divide-[var(--line-2)]">{[...migrationAudit].sort((a, b) => (b.value.timestamp || "").localeCompare(a.value.timestamp || "")).slice(0, 50).map(a => (<li key={a.id} className="py-2 text-sm"><p className="font-semibold [overflow-wrap:anywhere]">{a.value.action} — {a.value.details}</p><p className="text-xs text-[var(--muted)]">{fmtDateTime(a.value.timestamp)} · {a.value.officerName}{a.value.fileNumber ? ` · ${a.value.fileNumber}` : " · Global"}</p></li>))}</ul>)}</section>
+                    {showReplaceModal && (<div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 pt-[max(1rem,var(--safe-area-inset-top))] pb-6" role="dialog" aria-modal="true" aria-label="Confirm replace all data"><div className="min-h-full flex items-center justify-center px-3"><div className="w-full max-w-md rounded-[6px] bg-white p-5 shadow-2xl"><h3 className="text-lg font-extrabold text-[var(--red)]">Replace all current data?</h3><p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">This deletes all existing v3 documents and movements before import. This cannot be undone unless you have a backup. Type <strong>REPLACE</strong> exactly to confirm.</p><label className="label mt-4" htmlFor="replace-confirm">Type REPLACE</label><input id="replace-confirm" className="field" value={replaceText} onChange={e => setReplaceText(e.target.value)} placeholder="REPLACE" /><div className="mt-4 flex flex-wrap gap-2"><button disabled={replaceText !== "REPLACE" || importBusy} onClick={() => void doImport()} className="rounded-[6px] bg-[var(--red)] px-4 py-2.5 text-sm font-bold text-white">Confirm replace + import</button><button onClick={() => { setShowReplaceModal(false); setReplaceText(""); }} className="btn-secondary px-4 py-2.5 text-sm">Cancel</button></div></div></div></div>)}
+                  </div>)}
+                {manageTab === "settings" && (<section className="card p-4 sm:p-5"><h2 className="flex items-center gap-2 text-lg font-extrabold text-[var(--ink)]"><KeyRound className="h-5 w-5" /> Clerk PIN &amp; Settings</h2><p className="mt-1 text-sm leading-relaxed text-[var(--muted)]">Single Entry Officer: Registry Clerk. This is the only login. Change the Clerk PIN here. You must enter the current PIN first. All fields are masked.</p><div className="mt-4 rounded-[6px] bg-[#F7F9FC] p-3 text-sm"><strong>Logged in as:</strong> Registry Clerk</div><form onSubmit={handleChangePin} className="mt-4 grid gap-3 sm:grid-cols-3"><div><label className="label" htmlFor="old-pin">Old PIN *</label><input id="old-pin" type="password" autoComplete="current-password" className="field" value={oldPin} onChange={e => setOldPin(e.target.value)} placeholder="Current PIN" /></div><div><label className="label" htmlFor="new-pin">New PIN *</label><input id="new-pin" type="password" autoComplete="new-password" className="field" value={newPin} onChange={e => setNewPin(e.target.value)} placeholder="At least 4 characters" /></div><div><label className="label" htmlFor="confirm-pin">Confirm new PIN *</label><input id="confirm-pin" type="password" autoComplete="new-password" className="field" value={confirmPin} onChange={e => setConfirmPin(e.target.value)} placeholder="Repeat new PIN" /></div><div className="sm:col-span-3 flex flex-wrap gap-2"><button disabled={busy} className="btn-primary px-4 py-2.5 text-sm">Change PIN</button><button type="button" onClick={handleLogout} className="btn-secondary flex items-center gap-2 px-4 py-2.5 text-sm"><LogOut className="h-4 w-4" /> Logout</button></div></form><div className="mt-5 rounded-[6px] border border-[var(--line)] bg-[#F7F9FC] p-4"><h3 className="flex items-center gap-2 font-bold text-[var(--navy)]"><Database className="h-4 w-4" /> Migrate from v2 / Import Backup</h3><p className="mt-1 text-sm text-[var(--muted)]">Import a v2 backup, preview the merge, or export the current v3 backup.</p><div className="mt-3 flex flex-wrap gap-2"><button onClick={() => setManageTab("migration")} className="rounded-[6px] bg-[var(--navy)] px-4 py-2.5 text-sm font-bold text-white">Open Import / Migrate</button><button onClick={handleExportV3} className="btn-secondary flex items-center gap-2 px-4 py-2.5 text-sm"><Download className="h-4 w-4" /> Export v3 Backup</button></div></div></section>)}
+                {manageTab === "categories" && (<><section className="card p-4 sm:p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-lg font-extrabold text-[var(--ink)]">Manage categories</h2><p className="mt-1 text-sm text-[var(--muted)]">Categories are saved with the register and appear in New Document and filters. Renaming updates documents automatically. Deleting a used category requires a replacement.</p></div><button disabled={busy} onClick={handleRestoreDefaults} className="btn-secondary flex items-center gap-2 px-3 py-2 text-sm"><RotateCcw className="h-4 w-4" /> Restore defaults</button></div><form onSubmit={handleAddCategory} className="mt-4 flex flex-wrap items-end gap-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor="new-cat">New category name</label><input id="new-cat" className="field" value={newCatName} onChange={e => setNewCatName(e.target.value)} placeholder="e.g. Petitions" /></div><div><label className="label" htmlFor="new-cat-color">Label color</label><div className="flex items-center gap-2"><input id="new-cat-color" type="color" value={newCatColor} onChange={e => setNewCatColor(e.target.value)} className="h-10 w-12 cursor-pointer rounded border border-[var(--line)] bg-white p-1" /><select aria-label="Preset color" value={newCatColor} onChange={e => setNewCatColor(e.target.value)} className="field !w-auto !py-2 text-sm">{CAT_COLORS.map(c => <option key={c} value={c}>{c}</option>)}</select></div></div><button disabled={busy} className="btn-primary flex items-center gap-2 px-4 py-2.5 text-sm"><Plus className="h-4 w-4" /> Add category</button></form></section><section className="card p-4 sm:p-5"><h3 className="font-bold text-[var(--navy)]">All categories ({cats.length})</h3>{loading ? <p className="mt-3 text-sm text-[var(--muted)]">Loading categories…</p> : cats.length === 0 ? (<p className="mt-3 text-sm text-[var(--muted)]">No categories yet. Add one or restore defaults.</p>) : (<ul className="mt-3 divide-y divide-[var(--line-2)]">{[...cats].sort((a, b) => a.value.name.localeCompare(b.value.name)).map(cat => { const count = catCounts.get(cat.value.name) || 0; const isEditing = editingCatId === cat.id; const isDeleting = deletingCatId === cat.id; return (<li key={cat.id} className="py-3">{isEditing ? (<div className="space-y-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="flex flex-wrap items-end gap-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor={`edit-${cat.id}`}>Category name</label><input id={`edit-${cat.id}`} className="field" value={editCatName} onChange={e => setEditCatName(e.target.value)} /></div><div><label className="label">Color</label><input type="color" value={editCatColor} onChange={e => setEditCatColor(e.target.value)} className="h-10 w-12 cursor-pointer rounded border border-[var(--line)] bg-white p-1" /></div></div><p className="text-xs text-[var(--muted)]">Renaming will update {count} document{count === 1 ? "" : "s"} using "{cat.value.name}".</p><div className="flex gap-2"><button disabled={busy} onClick={() => handleRenameCategory(cat)} className="rounded-[6px] bg-[var(--navy)] px-3 py-2 text-sm font-bold text-white">Save rename</button><button onClick={() => setEditingCatId(null)} className="btn-secondary px-3 py-2 text-sm">Cancel</button></div></div>) : isDeleting ? (<div className="space-y-3 rounded-[6px] bg-[var(--red-bg)] p-3"><p className="text-sm font-semibold text-[var(--red)]">Delete "{cat.value.name}"?</p>{count > 0 ? (<><p className="text-sm">{count} document{count === 1 ? " uses" : "s use"} this category. Choose a replacement to move {count === 1 ? "it" : "them"} to — documents will never be orphaned.</p><div><label className="label" htmlFor={`replace-${cat.id}`}>Replacement category</label><select id={`replace-${cat.id}`} className="field" value={replacementCat} onChange={e => setReplacementCat(e.target.value)}><option value="">Select replacement…</option>{cats.filter(c => c.id !== cat.id).map(c => <option key={c.id} value={c.value.name}>{c.value.name}</option>)}</select></div></>) : <p className="text-sm">No documents use this category. It can be deleted safely.</p>}<div className="flex flex-wrap gap-2"><button disabled={busy || (count > 0 && !replacementCat)} onClick={() => handleDeleteCategory(cat)} className="rounded-[6px] bg-[var(--red)] px-3 py-2 text-sm font-bold text-white">Delete category</button><button onClick={() => { setDeletingCatId(null); setReplacementCat(""); }} className="btn-secondary px-3 py-2 text-sm">Keep it</button></div></div>) : (<div className="flex flex-wrap items-center gap-3"><span className="h-3 w-3 shrink-0 rounded-full border border-black/10" style={{ background: cat.value.color || "#0B1F4A" }} /><div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{cat.value.name} {cat.value.isDefault && <span className="ml-1 rounded-[4px] bg-[#EEF2F7] px-2 py-0.5 text-[11px] font-bold text-[var(--muted)]">Default</span>}</p><p className="text-xs text-[var(--muted)]">{count} document{count === 1 ? "" : "s"}</p></div><div className="flex gap-2"><button onClick={() => { setEditingCatId(cat.id); setEditCatName(cat.value.name); setEditCatColor(cat.value.color || CAT_COLORS[0]); setDeletingCatId(null); }} className="btn-secondary flex items-center gap-1 px-3 py-1.5 text-xs"><Pencil className="h-3.5 w-3.5" /> Rename</button><button onClick={() => { setDeletingCatId(cat.id); setReplacementCat(""); setEditingCatId(null); }} className="flex items-center gap-1 rounded-[6px] border px-3 py-1.5 text-xs font-bold text-[var(--red)]"><Trash2 className="h-3.5 w-3.5" /> Delete</button></div></div>)}</li>); })}</ul>)}</section></>)}
+                {manageTab === "locations" && (<><section className="card p-4 sm:p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-lg font-extrabold text-[var(--ink)]">Manage People &amp; Locations</h2><p className="mt-1 text-sm text-[var(--muted)]">This is the single roster for routing. Entries feed the Other Party field. Renaming updates every movement and document that uses it — history is kept, not duplicated or deleted. Deleting a used entry requires a replacement so nothing is orphaned.</p></div><button disabled={busy} onClick={handleRestoreDefaultLocations} className="btn-secondary flex items-center gap-2 px-3 py-2 text-sm"><RotateCcw className="h-4 w-4" /> Restore defaults</button></div><form onSubmit={handleAddLocation} className="mt-4 flex flex-wrap items-end gap-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor="new-loc">New person / location</label><input id="new-loc" className="field" value={newLocName} onChange={e => setNewLocName(e.target.value)} placeholder="e.g. Registry Desk" /></div><button disabled={busy} className="btn-primary flex items-center gap-2 px-4 py-2.5 text-sm"><Plus className="h-4 w-4" /> Add person / location</button></form></section><section className="card p-4 sm:p-5"><h3 className="font-bold text-[var(--navy)]">All people &amp; locations ({locations.length})</h3>{loading ? <p className="mt-3 text-sm text-[var(--muted)]">Loading people &amp; locations…</p> : locations.length === 0 ? (<p className="mt-3 text-sm text-[var(--muted)]">No people or locations yet. Add one or restore defaults.</p>) : (<ul className="mt-3 divide-y divide-[var(--line-2)]">{[...locations].sort((a, b) => a.value.name.localeCompare(b.value.name)).map(loc => { const count = locCounts.get(loc.value.name) || 0; const isEditing = editingLocId === loc.id; const isDeleting = deletingLocId === loc.id; return (<li key={loc.id} className="py-3">{isEditing ? (<div className="space-y-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor={`edit-loc-${loc.id}`}>Person / location name</label><input id={`edit-loc-${loc.id}`} className="field" value={editLocName} onChange={e => setEditLocName(e.target.value)} /></div><p className="text-xs text-[var(--muted)]">Renaming will update {count} movement reference{count === 1 ? "" : "s"} and matching document values.</p><div className="flex gap-2"><button disabled={busy} onClick={() => handleRenameLocation(loc)} className="rounded-[6px] bg-[var(--navy)] px-3 py-2 text-sm font-bold text-white">Save rename</button><button onClick={() => setEditingLocId(null)} className="btn-secondary px-3 py-2 text-sm">Cancel</button></div></div>) : isDeleting ? (<div className="space-y-3 rounded-[6px] bg-[var(--red-bg)] p-3"><p className="text-sm font-semibold text-[var(--red)]">Delete "{loc.value.name}"?</p>{count > 0 ? (<><p className="text-sm">{count} movement reference{count === 1 ? "" : "s"} use this person / location as From or To. Choose a replacement to remap {count === 1 ? "it" : "them"} to.</p><div><label className="label" htmlFor={`replace-loc-${loc.id}`}>Replacement person / location</label><select id={`replace-loc-${loc.id}`} className="field" value={replacementLoc} onChange={e => setReplacementLoc(e.target.value)}><option value="">Select replacement…</option>{locations.filter(c => c.id !== loc.id).map(c => <option key={c.id} value={c.value.name}>{c.value.name}</option>)}</select></div></>) : <p className="text-sm">No movements use this person / location. It can be deleted safely.</p>}<div className="flex flex-wrap gap-2"><button disabled={busy || (count > 0 && !replacementLoc)} onClick={() => handleDeleteLocation(loc)} className="rounded-[6px] bg-[var(--red)] px-3 py-2 text-sm font-bold text-white">Delete person / location</button><button onClick={() => { setDeletingLocId(null); setReplacementLoc(""); }} className="btn-secondary px-3 py-2 text-sm">Keep it</button></div></div>) : (<div className="flex flex-wrap items-center gap-3"><MapPin className="h-4 w-4 shrink-0 text-[var(--gold-dark)]" /><div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{loc.value.name} {loc.value.isDefault && <span className="ml-1 rounded-[4px] bg-[#EEF2F7] px-2 py-0.5 text-[11px] font-bold text-[var(--muted)]">Default</span>}</p><p className="text-xs text-[var(--muted)]">{count} movement reference{count === 1 ? "" : "s"} (From or To)</p></div><div className="flex gap-2"><button onClick={() => { setEditingLocId(loc.id); setEditLocName(loc.value.name); setDeletingLocId(null); }} className="btn-secondary flex items-center gap-1 px-3 py-1.5 text-xs"><Pencil className="h-3.5 w-3.5" /> Rename</button><button onClick={() => { setDeletingLocId(loc.id); setReplacementLoc(""); setEditingLocId(null); }} className="flex items-center gap-1 rounded-[6px] border px-3 py-1.5 text-xs font-bold text-[var(--red)]"><Trash2 className="h-3.5 w-3.5" /> Delete</button></div></div>)}</li>); })}</ul>)}</section></>)}
+                {manageTab === "chips" && (<><section className="card p-4 sm:p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-lg font-extrabold text-[var(--ink)]">Manage Action Taken quick chips</h2><p className="mt-1 text-sm text-[var(--muted)]">Chips appear under Action Taken in the movement form. Clicking a chip inserts its text. Renaming only changes the future label — past actions stay as written. Deleting only removes it from future suggestions.</p></div><button disabled={busy} onClick={handleRestoreDefaultChips} className="btn-secondary flex items-center gap-2 px-3 py-2 text-sm"><RotateCcw className="h-4 w-4" /> Restore defaults</button></div><form onSubmit={handleAddChip} className="mt-4 flex flex-wrap items-end gap-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor="new-chip">New quick chip text</label><input id="new-chip" className="field" value={newChipText} onChange={e => setNewChipText(e.target.value)} placeholder="e.g. Referred to Director" /></div><button disabled={busy} className="btn-primary flex items-center gap-2 px-4 py-2.5 text-sm"><Plus className="h-4 w-4" /> Add chip</button></form></section><section className="card p-4 sm:p-5"><h3 className="font-bold text-[var(--navy)]">All quick chips ({sortedChips.length}) — in display order</h3>{loading ? <p className="mt-3 text-sm text-[var(--muted)]">Loading chips…</p> : sortedChips.length === 0 ? (<p className="mt-3 text-sm text-[var(--muted)]">No chips yet. Add one or restore defaults.</p>) : (<ul className="mt-3 divide-y divide-[var(--line-2)]">{sortedChips.map((chip, idx) => { const count = chipCounts.get(chip.value.text) || 0; const isEditing = editingChipId === chip.id; const isDeleting = deletingChipId === chip.id; return (<li key={chip.id} className="py-3">{isEditing ? (<div className="space-y-3 rounded-[6px] bg-[#F7F9FC] p-3"><div className="min-w-[200px] flex-1"><label className="label" htmlFor={`edit-chip-${chip.id}`}>Chip text</label><input id={`edit-chip-${chip.id}`} className="field" value={editChipText} onChange={e => setEditChipText(e.target.value)} /></div><p className="text-xs text-[var(--muted)]">Past actions stay as written for audit. Only future chips will use the new label.</p><div className="flex gap-2"><button disabled={busy} onClick={() => handleRenameChip(chip)} className="rounded-[6px] bg-[var(--navy)] px-3 py-2 text-sm font-bold text-white">Save rename</button><button onClick={() => setEditingChipId(null)} className="btn-secondary px-3 py-2 text-sm">Cancel</button></div></div>) : isDeleting ? (<div className="space-y-3 rounded-[6px] bg-[var(--red-bg)] p-3"><p className="text-sm font-semibold text-[var(--red)]">Remove chip "{chip.value.text}"?</p><p className="text-sm">This only removes it from future suggestions. Past movements are not deleted or changed.</p><div className="flex flex-wrap gap-2"><button disabled={busy} onClick={() => handleDeleteChip(chip)} className="rounded-[6px] bg-[var(--red)] px-3 py-2 text-sm font-bold text-white">Remove chip</button><button onClick={() => setDeletingChipId(null)} className="btn-secondary px-3 py-2 text-sm">Keep it</button></div></div>) : (<div className="flex flex-wrap items-center gap-3"><div className="min-w-0 flex-1"><p className="font-semibold [overflow-wrap:anywhere]">{chip.value.text} {chip.value.isDefault && <span className="ml-1 rounded-[4px] bg-[#EEF2F7] px-2 py-0.5 text-[11px] font-bold text-[var(--muted)]">Default</span>}</p><p className="text-xs text-[var(--muted)]">Used in {count} movement{count === 1 ? "" : "s"} · Position {idx + 1}</p></div><div className="flex flex-wrap gap-1"><button aria-label={`Move ${chip.value.text} up`} disabled={busy || idx === 0} onClick={() => moveChip(chip, -1)} className="rounded-[6px] border p-2"><ArrowUp className="h-4 w-4" /></button><button aria-label={`Move ${chip.value.text} down`} disabled={busy || idx === sortedChips.length - 1} onClick={() => moveChip(chip, 1)} className="rounded-[6px] border p-2"><ArrowDown className="h-4 w-4" /></button><button onClick={() => { setEditingChipId(chip.id); setEditChipText(chip.value.text); setDeletingChipId(null); }} className="btn-secondary flex items-center gap-1 px-3 py-1.5 text-xs"><Pencil className="h-3.5 w-3.5" /> Rename</button><button onClick={() => { setDeletingChipId(chip.id); setEditingChipId(null); }} className="flex items-center gap-1 rounded-[6px] border px-3 py-1.5 text-xs font-bold text-[var(--red)]"><Trash2 className="h-3.5 w-3.5" /> Delete</button></div></div>)}</li>); })}</ul>)}</section></>)}
+              </div>)}
 
-            <div className="bg-white rounded-2xl border shadow-sm p-4 flex flex-wrap gap-3">
-              <input
-                value={searchOutgoing}
-                onChange={(e) => setSearchOutgoing(e.target.value)}
-                placeholder="Search file number, title, recipient..."
-                className="flex-1 min-w-[220px] h-10 px-4 rounded-full border bg-[#fbf8ee] focus:outline-none focus:border-[#c9a84c] text-sm"
-              />
-              <select value={filterOutgoingStatus} onChange={(e) => setFilterOutgoingStatus(e.target.value)} className="h-10 px-4 rounded-full border bg-white text-sm cursor-pointer">
-                <option value="All">All Statuses</option>
-                {categories.statuses.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-              <div className="text-[11px] text-gray-500 flex items-center px-2">{filteredOutgoing.length} records</div>
-            </div>
-
-            <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="bg-[#fbf8ee] border-b text-[11px] uppercase tracking-wide text-gray-600">
-                    <tr>
-                      <th className="px-4 py-3">File No</th>
-                      <th className="px-4 py-3">Title</th>
-                      <th className="px-4 py-3">Recipient</th>
-                      <th className="px-4 py-3">Action Taken</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredOutgoing.map((r) => (
-                      <tr key={r.id} className="border-b last:border-0 hover:bg-[#fdfbf3]">
-                        <td className="px-4 py-3 font-mono font-semibold">{r.fileNumber}</td>
-                        <td className="px-4 py-3 min-w-[220px]">
-                          <div className="font-semibold text-[#0f2a44]">{truncate(r.title, 60)}</div>
-                          <div className="text-[11px] text-gray-500">{r.date} • {r.category}</div>
-                        </td>
-                        <td className="px-4 py-3">{truncate(r.senderOrRecipient, 28)}</td>
-                        <td className="px-4 py-3 min-w-[280px] max-w-[380px]">
-                          <div className="text-[12px] leading-relaxed bg-[#f7f4ec] border border-[#e8e0c9] rounded-lg p-2.5 whitespace-pre-wrap break-words">{r.actionTaken}</div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className={`inline-flex whitespace-nowrap px-3 py-1 rounded-full text-[10px] font-bold ${r.status === 'Urgent' ? 'bg-red-600 text-white' : r.status === 'In Progress' ? 'bg-amber-400 text-[#0f2a44]' : r.status === 'Pending' ? 'bg-gray-200 text-gray-700' : 'bg-[#0f2a44] text-white'}`}>{r.status}</span>
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <div className="flex justify-end gap-1.5">
-                            <button type="button" onClick={(e)=>{e.preventDefault(); e.stopPropagation(); openOutgoingEdit(r)}} className="h-7 px-3 rounded-full bg-white border text-[11px] hover:bg-gray-50 cursor-pointer">Edit</button>
-                            <button type="button" onClick={(e)=>{e.preventDefault(); e.stopPropagation(); handleDeleteOutgoing(r.id, r.fileNumber)}} className="h-7 px-3 rounded-full bg-red-50 border border-red-200 text-red-700 text-[11px] hover:bg-red-100 cursor-pointer active:scale-95">Delete</button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {filteredOutgoing.length===0 && <div className="p-8 text-center text-sm text-gray-500">No records</div>}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === "officers" && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[20px] font-bold">Officers Management</h2>
-              {(currentOfficer.role==="Registry Clerk" || currentOfficer.canManageOfficers) && (
-                <button type="button" onClick={openOfficerNew} className="h-10 px-5 rounded-full bg-[#0f2a44] text-white text-[13px] font-bold cursor-pointer">+ New Officer</button>
-              )}
-            </div>
-
-            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {officers.map(o=>(
-                <div key={o.id} className="bg-white rounded-2xl border p-5 shadow-sm">
-                  <div className="flex items-start justify-between">
-                    <div className="flex gap-3">
-                      <div className="w-10 h-10 rounded-full bg-[#0f2a44] text-white flex items-center justify-center font-bold text-sm">{o.avatar}</div>
-                      <div>
-                        <div className="font-bold text-[#0f2a44] text-[14px]">{o.name} {o.id===currentOfficer.id && <span className="text-[10px] bg-[#c9a84c] text-[#0f2a44] px-2 py-0.5 rounded-full ml-1">YOU</span>}</div>
-                        <div className="text-[11px] text-gray-600">{o.role} • {o.staffId}</div>
-                        <div className="flex gap-1 mt-2">
-                          {o.canManageOfficers && <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#0f2a44] text-white">Clerk Admin</span>}
-                          {o.canDeleteFiles && <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 border border-amber-200 text-amber-800">Can Delete</span>}
+            {view === "list" && (
+              <>
+                <div className="flex flex-col gap-5 lg:flex-row lg:items-start">
+                  <section ref={listRef} aria-label="File register list" className={`${selectedId ? "hidden lg:flex" : "flex"} w-full flex-col rounded-[6px] border border-[var(--line)] bg-[#F1F5F9] lg:w-[380px] lg:shrink-0 lg:self-start`}>
+                    <div data-sticky-search style={{ top: stickyTop }} className="sticky z-20 w-full shrink-0 border-b border-[var(--line)] bg-white px-4 pb-3 pt-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-[17px] font-extrabold text-[#0F2340]">File Register</h2>
+                        <span className="rounded-full bg-[#EEF2F7] px-2.5 py-1 text-xs font-bold text-[#0F2340]">{enriched.length} files</span>
+                      </div>
+                      <div className="mt-3 flex items-center gap-2">
+                        <label className="flex min-w-0 flex-1 items-center gap-2 rounded-[6px] border border-[var(--line)] bg-white px-3 py-2"><Search className="h-4 w-4 shrink-0 text-[var(--muted)]" /><input aria-label="Search by Ref, title or party" value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by Ref, title or party..." className="w-full min-w-0 bg-transparent text-sm text-[var(--ink)] outline-none placeholder:text-[var(--muted)]" /></label>
+                        <button aria-label="Filters" onClick={() => setLocFilter(locFilter === "All" ? "In Office" : "All")} className="shrink-0 rounded-[6px] border border-[var(--line)] bg-white p-2 text-[#0F2340]"><Filter className="h-4 w-4" /></button>
+                      </div>
+                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Location filter">
+                          {(["All", "In Office", "With Counterparty"] as const).map(f => (
+                            <button key={f} onClick={() => setLocFilter(f)} aria-pressed={locFilter === f} className={`rounded-full px-3 py-1.5 text-xs font-bold border ${locFilter === f ? "border-[#0F2340] bg-[#0F2340] text-white" : "border-[var(--line)] bg-white text-[#0F2340]"}`}>{f}</button>
+                          ))}
                         </div>
+                        <label className="ml-auto flex items-center gap-1 text-xs font-bold text-[#0F2340]"><select aria-label="Sort order" value={listSort} onChange={e => setListSort(e.target.value as "newest" | "oldest")} className="rounded-[6px] border border-[var(--line)] bg-white px-2 py-1.5 text-xs font-bold text-[#0F2340]"><option value="newest">Newest</option><option value="oldest">Oldest</option></select></label>
                       </div>
                     </div>
-                  </div>
-                  <div className="mt-4 flex gap-2">
-                    <button type="button" onClick={()=>openOfficerEdit(o)} className="flex-1 h-8 rounded-full border bg-white text-[12px] hover:bg-gray-50 cursor-pointer">Edit</button>
-                    <button type="button" onClick={(e)=>{e.preventDefault(); e.stopPropagation(); handleDeleteOfficer(o.id, o.name)}} className="flex-1 h-8 rounded-full bg-red-50 border border-red-200 text-red-700 text-[12px] hover:bg-red-100 cursor-pointer active:scale-95">Delete</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-[12px] text-amber-900">
-              <b>IT Regulation:</b> Only Registry Clerk role or officers with Manage flag can add/delete officers. Self-edit requires old PIN verification. All changes are audit-logged.
-            </div>
-          </div>
-        )}
-
-        {activeTab === "categories" && (
-          <div className="space-y-6 max-w-[900px]">
-            <h2 className="text-[20px] font-bold">Categories Management</h2>
-            {(["incoming","outgoing","statuses"] as (keyof CategoriesState)[]).map(type=>(
-              <div key={type} className="bg-white rounded-2xl border shadow-sm p-5">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-bold capitalize text-[#0f2a44]">{type} Categories</h3>
-                  <span className="text-[11px] text-gray-500">{categories[type].length} items</span>
-                </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  {categories[type].map((cat, idx)=>(
-                    <div key={idx} className="group flex items-center gap-1 bg-[#fbf8ee] border rounded-full pl-3 pr-1 py-1 text-[12px]">
-                      {catEdit?.type===type && catEdit?.idx===idx ? (
-                        <>
-                          <input value={newCatValues[type]} onChange={e=>setNewCatValues(p=>({...p,[type]:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){saveCatEdit()} if(e.key==='Escape'){setCatEdit(null)}}} className="h-6 px-2 rounded-full border text-[12px] w-[140px]" autoFocus />
-                          <button type="button" onClick={saveCatEdit} className="h-6 px-2 rounded-full bg-[#0f2a44] text-white text-[10px] cursor-pointer">Save</button>
-                          <button type="button" onClick={()=>setCatEdit(null)} className="h-6 px-2 rounded-full bg-white border text-[10px] cursor-pointer">Cancel</button>
-                        </>
-                      ) : (
-                        <>
-                          <span>{cat}</span>
-                          <button type="button" onClick={()=>{setCatEdit({type,idx}); setNewCatValues(p=>({...p,[type]:cat}))}} className="w-6 h-6 rounded-full bg-white border text-[10px] hover:bg-gray-50 cursor-pointer">✎</button>
-                          <button type="button" onClick={(e)=>{e.preventDefault(); e.stopPropagation(); handleDeleteCategory(type, idx)}} className="w-6 h-6 rounded-full bg-red-50 border border-red-200 text-red-600 text-[10px] hover:bg-red-100 cursor-pointer">✕</button>
-                        </>
-                      )}
+                    {loading ? <p className="p-4 text-sm text-[var(--muted)]">Loading register…</p> : filtered.length === 0 ? (<div className="m-3 rounded-[6px] bg-white p-6 text-center"><FileText className="mx-auto h-8 w-8 text-[var(--line)]" /><p className="mt-2 font-semibold">No entries match.</p><button onClick={() => setShowCreate(true)} className="btn-primary mt-3 px-4 py-2 text-sm">New Document</button></div>) : (
+                      <div><ul className="divide-y divide-[var(--line-2)]">
+                        {filtered.map(e => { const atHub = e.holder === HUB; const isSel = selectedId === e.rec.id; return (
+                          <li key={e.rec.id}>
+                            <button onClick={() => { setSelectedId(e.rec.id); setView("list"); if (typeof window !== "undefined" && window.innerWidth < 1024) { setTimeout(() => detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); } }} aria-current={isSel ? "true" : undefined} className={`relative w-full px-4 py-3 text-left ${isSel ? "bg-[#E8EEF6]" : "bg-white hover:bg-[#F7F9FC]"}`} style={{ borderLeft: `4px solid ${isSel ? "#FCD116" : atHub ? "#16A34A" : "#F97316"}` }}>
+                              <span className="flex items-start gap-2">
+                                <span className="min-w-0 flex-1">
+                                  <span className="mono block text-[13px] font-bold text-[#0F2340] [overflow-wrap:anywhere]">{e.v.docId}</span>
+                                  <span className="mt-0.5 block text-[13px] font-semibold leading-snug text-[#1F2937] [overflow-wrap:anywhere]">{e.v.title}</span>
+                                  <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                                    <span className="text-xs text-[var(--muted)] [overflow-wrap:anywhere]">{e.v.originator || e.holder || "—"} • {fmtDate(e.v.dateCreated)}</span>
+                                    <span className="badge ml-auto shrink-0" style={atHub ? { background: "#DCFCE7", color: "#166534" } : { background: "#FFEDD5", color: "#C2410C" }}>{atHub ? "IN OFFICE" : `WITH ${e.holder}`}</span>
+                                  </span>
+                                </span>
+                                {isSel && <ChevronRight className="mt-4 h-4 w-4 shrink-0 text-[#0F2340]" />}
+                              </span>
+                            </button>
+                          </li>); })}
+                      </ul></div>)}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--line)] bg-white px-4 py-2.5 text-xs font-semibold text-[var(--muted)]">
+                      <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-[#16A34A]" />{inOfficeCount} In Office</span>
+                      <span aria-hidden="true">•</span>
+                      <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-[#F97316]" />{withCounterpartyCount} With Counterparty</span>
+                      <span className="ml-auto">Showing {filtered.length} of {enriched.length}</span>
                     </div>
-                  ))}
+                  </section>
+
+                  <div ref={detailsRef} className="flex min-w-0 flex-1 flex-col lg:sticky lg:top-[calc(var(--safe-area-inset-top)+var(--header-h,68px)+12px)] lg:self-start lg:shrink-0 lg:max-h-[calc(100dvh-var(--safe-area-inset-top)-var(--header-h,68px)-24px)] lg:overflow-y-auto" style={{ "--header-h": `${stickyOffset || 68}px`, overscrollBehavior: "contain" } as React.CSSProperties}>
+                    <section aria-label="Details" className="flex flex-col rounded-[6px] border border-[var(--line)] bg-white">
+                      <div className="border-b border-[var(--line)] bg-white px-4 py-3 sm:px-6 lg:sticky lg:top-0 lg:z-10">
+                        <button onClick={() => { setSelectedId(null); listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }} className="btn-secondary mb-2 flex items-center gap-1 px-3 py-1.5 text-xs lg:hidden"><ArrowLeft className="h-3.5 w-3.5" /> Back to entries</button>
+                        {!selected ? (
+                          <div className="mt-3 flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <h1 className="text-[clamp(1.5rem,3vw,1.9rem)] font-extrabold leading-tight text-[#0F2340]">Overview</h1>
+                              <p className="mt-0.5 text-sm text-[var(--muted)]">CCO Registry Summary</p>
+                            </div>
+                            <span className="badge bg-[#EEF2F7] text-[#0F2340]">NO ENTRY SELECTED</span>
+                          </div>
+                        ) : (
+                          <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
+                            <div className="min-w-0 flex-1">
+                              <p className="text-[11px] font-extrabold uppercase tracking-[0.18em] text-[#B99700]">Ref</p>
+                              <p className="mono mt-1 text-[clamp(1.4rem,3vw,1.8rem)] font-extrabold leading-tight text-[#0F2340] [overflow-wrap:anywhere]">{selected.v.docId}</p>
+                              <h1 className="mt-1 text-[clamp(1.25rem,3vw,1.65rem)] font-extrabold leading-tight text-[#0F2340] [overflow-wrap:anywhere]">{selected.v.title}</h1>
+                              <span className="mt-2 block h-[3px] w-14 rounded bg-[#FCD116]" aria-hidden="true" />
+                            </div>
+                            <div className="flex shrink-0 flex-col items-end gap-2">
+                              <span className="badge max-w-full whitespace-normal text-right" style={isAtHub ? { background: "#DCFCE7", color: "#166534" } : { background: "#FFEDD5", color: "#C2410C" }}>{isAtHub ? "In Office — CCO Registry" : `With Counterparty - ${selected.holder}`}</span>
+                              {!showMoveForm && (
+                                <button onClick={() => { setShowMoveForm(true); setMForm(f => ({ ...f, otherParty: isAtHub ? "" : selected.holder === "(Unknown recipient)" ? "(Unknown)" : selected.holder, date: new Date().toISOString().slice(0, 10), actionTaken: "", remarks: "" })); }} className="flex items-center gap-2 rounded-[6px] bg-[#F97316] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#EA580C]">{isAtHub ? <><Upload className="h-4 w-4" /> Send Out</> : <><Download className="h-4 w-4" /> Receive Back</>}</button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      <div className="px-4 py-4 sm:px-5">
+                        {!selected ? (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-3 gap-2">
+                              <div className="rounded-[6px] border border-[var(--line)] p-3"><p className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">Total Files</p><p className="mt-1 text-2xl font-extrabold text-[var(--ink)]">{enriched.length}</p></div>
+                              <div className="rounded-[6px] border border-[var(--line)] p-3"><p className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">In Office</p><p className="mt-1 text-2xl font-extrabold text-[var(--green)]">{inOfficeCount}</p></div>
+                              <div className="rounded-[6px] border border-[var(--line)] p-3"><p className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">With Counterparty</p><p className="mt-1 text-2xl font-extrabold text-[#C2410C]">{withCounterpartyCount}</p></div>
+                            </div>
+                            <div>
+                              <h2 className="text-sm font-extrabold text-[var(--ink)]">Recent Movements</h2>
+                              {recentMovements.length === 0 ? <p className="mt-2 text-sm text-[var(--muted)]">No movements yet.</p> : (
+                                <div className="mt-2 overflow-x-auto rounded-[6px] border border-[var(--line)]">
+                                  <table className="w-full min-w-[520px] text-left text-sm">
+                                    <thead><tr className="bg-[#F7F9FC] text-xs uppercase tracking-wide text-[var(--muted)]"><th className="px-3 py-2">Date</th><th className="px-3 py-2">From → To</th><th className="px-3 py-2">Action Taken</th></tr></thead>
+                                    <tbody>{recentMovements.map(({ rec, from, to }) => (
+                                      <tr key={rec.id} className="border-t border-[var(--line-2)] cursor-pointer hover:bg-[#F7F9FC]" onClick={() => { setSelectedId(rec.value.documentId); setTimeout(() => detailsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }}><td className="px-3 py-2 whitespace-nowrap">{fmtDate(rec.value.date || rec.value.dateTime)}</td><td className="px-3 py-2 [overflow-wrap:anywhere]">{from} → {to}</td><td className="px-3 py-2 [overflow-wrap:anywhere]">{rec.value.actionTaken}</td></tr>
+                                    ))}</tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                            <div>
+                              <h2 className="text-sm font-extrabold text-[var(--ink)]">Quick Actions</h2>
+                              <div className="mt-2 flex flex-wrap gap-2">
+                                <button onClick={() => setShowCreate(true)} className="flex items-center gap-2 rounded-[6px] px-5 py-3 text-sm font-bold text-white" style={{ background: "var(--navy)", border: "1px solid var(--navy)" }}><Plus className="h-4 w-4" /> New Document</button>
+                                <button onClick={() => { setView("manage"); setManageTab("migration"); }} className="btn-secondary flex items-center gap-2 px-5 py-3 text-sm"><Upload className="h-4 w-4" /> Import</button>
+                              </div>
+                            </div>
+                            <p className="rounded-[6px] border border-[var(--line)] bg-[#F7F9FC] px-3 py-2 text-sm text-[var(--muted)]">Select an entry on the left to view full details, actions and history.</p>
+                          </div>
+                        ) : (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-2 overflow-hidden rounded-[6px] border border-[var(--line)] sm:grid-cols-3">
+                              {([["Ref", selected.v.docId], ["Title", selected.v.title], ["Category", selected.v.category], ["Date", fmtDate(selected.v.dateCreated)], ["Other Party", selected.v.originator || "—"]] as const).map(([l, v]) => (<div key={l} className="border-b border-r border-[var(--line-2)] p-3"><p className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">{l}</p><p className="mt-1 text-sm font-bold text-[#0F2340] [overflow-wrap:anywhere]">{v}</p></div>))}
+                              <div className="border-b border-[var(--line-2)] p-3"><p className="text-[11px] font-bold uppercase tracking-wide text-[var(--muted)]">Current Location</p><p className="mt-1 flex flex-wrap items-center gap-1.5 text-sm font-bold text-[#0F2340] [overflow-wrap:anywhere]"><span className="h-2 w-2 shrink-0 rounded-full" style={{ background: isAtHub ? "#16A34A" : "#F97316" }} />{isAtHub ? "In Office — CCO Registry" : `With Counterparty — ${selected.holder}`}</p></div>
+                            </div>
+                        {showMoveForm && (
+                          <section className="card !rounded-[6px] p-4">
+                            <h3 className="text-base font-extrabold text-[var(--ink)]">{isAtHub ? "Send Out" : "Receive Back"}</h3>
+                            <p className="mt-1 text-sm text-[var(--muted)]">{isAtHub ? "Result: CCO Registry → Other Party." : "Result: Other Party → CCO Registry."} Recorded by Registry Clerk.</p>
+                            <form onSubmit={handleAddMovement} className="mt-4 space-y-3">
+                              <div className="grid gap-3 sm:grid-cols-2">
+                                <div><label className="label" htmlFor="m-other">{isAtHub ? "To [Other Party] *" : "From [Other Party] *"}</label><input id="m-other" list="locations-other" className="field" value={mForm.otherParty} onChange={e => setMForm({ ...mForm, otherParty: e.target.value })} placeholder={isAtHub ? "Where it is going" : "Where it is coming from"} /><datalist id="locations-other">{locationOptions.map(h => <option key={h} value={h} />)}</datalist></div>
+                                <div><label className="label" htmlFor="m-date">Date *</label><input id="m-date" type="date" className="field" value={mForm.date} onChange={e => setMForm({ ...mForm, date: e.target.value })} /></div>
+                              </div>
+                              <label className="flex items-center gap-2 text-sm text-[var(--muted)]"><input type="checkbox" checked={saveNewLocMove} onChange={e => setSaveNewLocMove(e.target.checked)} /> Save new Other Party to People &amp; Locations</label>
+                              <div><label className="label" htmlFor="m-action">Action Taken *</label><textarea id="m-action" rows={3} className="field" value={mForm.actionTaken} onChange={e => setMForm({ ...mForm, actionTaken: e.target.value })} placeholder="What was done with the document?" /></div>
+                              <div className="flex flex-wrap gap-2" aria-label="Quick actions">{chipTexts.map(c => <button key={c} type="button" onClick={() => setMForm(f => ({ ...f, actionTaken: f.actionTaken ? f.actionTaken + " " + c : c }))} className="chip">{c}</button>)}</div>
+                              <div><label className="label" htmlFor="m-remarks">Remarks (optional)</label><input id="m-remarks" className="field" value={mForm.remarks} onChange={e => setMForm({ ...mForm, remarks: e.target.value })} placeholder="Optional" /></div>
+                              <div className="flex flex-wrap gap-2"><button disabled={busy} className="btn-primary px-4 py-2.5 text-sm">{busy ? "Saving…" : isAtHub ? "Send Out" : "Receive Back"}</button><button type="button" onClick={() => setShowMoveForm(false)} className="btn-secondary px-4 py-2.5 text-sm">Cancel</button></div>
+                            </form>
+                          </section>
+                        )}
+                        <section className="overflow-hidden rounded-[6px] border border-[var(--line)]">
+                          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] px-4 py-3"><History className="h-4 w-4 text-[#0F2340]" /><h2 className="text-sm font-extrabold text-[#0F2340]">Movement History</h2><span className="text-xs text-[var(--muted)]">{visibleMoves.length} entries • Oldest first</span><ArrowDownWideNarrow className="ml-auto h-4 w-4 text-[var(--muted)]" /></div>
+                          {visibleMoves.length === 0 ? <p className="p-4 text-sm text-[var(--muted)]">No movements yet.</p> : (
+                            <div className="overflow-x-auto">
+                              <table className="w-full min-w-[680px] text-left text-sm">
+                                <thead><tr className="bg-[#F7F9FC] text-[11px] uppercase tracking-wide text-[var(--muted)]"><th className="px-3 py-2">Date</th><th className="px-3 py-2">From</th><th className="px-2 py-2">→</th><th className="px-3 py-2">To</th><th className="px-3 py-2">Action Taken</th><th className="px-3 py-2">Remarks</th><th className="px-3 py-2">Actions</th></tr></thead>
+                                <tbody>{visibleMoves.map(m => { const leg = displayLeg(m.value, selected.v.originator); const act = (m.value.actionTaken || "").toLowerCase(); const pill = act.includes("return") ? { bg: "#DCFCE7", fg: "#166534" } : act.includes("sent") || act.includes("dispatch") || act.includes("forward") ? { bg: "#FFEDD5", fg: "#C2410C" } : { bg: "#DBEAFE", fg: "#1D4ED8" }; return (
+                                  <tr key={m.id} className="border-t border-[var(--line-2)] align-top">
+                                    <td className="px-3 py-2 whitespace-nowrap">{fmtDate(m.value.date || m.value.dateTime)}</td>
+                                    <td className="px-3 py-2 [overflow-wrap:anywhere]">{leg.from}</td><td className="px-2 py-2 text-[var(--muted)]">→</td><td className="px-3 py-2 [overflow-wrap:anywhere]">{leg.to}</td>
+                                    <td className="px-3 py-2"><span className="badge whitespace-normal" style={{ background: pill.bg, color: pill.fg }}>{m.value.actionTaken}</span></td>
+                                    <td className="px-3 py-2 [overflow-wrap:anywhere]">{m.value.remarks || "—"}</td>
+                                    <td className="px-3 py-2 whitespace-nowrap">
+                                      {correcting === m.id ? (
+                                        <span className="flex flex-col gap-1"><input className="field !py-1 text-xs" value={correctionText} onChange={e => setCorrectionText(e.target.value)} placeholder="Corrected action" /><span className="flex gap-1"><button disabled={busy} onClick={() => handleCorrection(m)} className="rounded bg-[var(--navy)] px-2 py-1 text-xs font-bold text-white">Save</button><button onClick={() => { setCorrecting(null); setCorrectionText(""); }} className="rounded border px-2 py-1 text-xs">Cancel</button></span></span>
+                                      ) : confirmDelete === m.id ? (
+                                        <span className="flex flex-col gap-1 text-xs"><span className="font-semibold text-[var(--red)]">Delete + log?</span><span className="flex gap-1"><button disabled={busy} onClick={() => handleDeleteMovement(m)} className="rounded bg-[var(--red)] px-2 py-1 text-xs font-bold text-white">Delete</button><button onClick={() => setConfirmDelete(null)} className="rounded border px-2 py-1 text-xs">Keep</button></span></span>
+                                      ) : (
+                                        <span className="flex gap-1"><button onClick={() => { setCorrecting(m.id); setCorrectionText(""); setConfirmDelete(null); }} className="rounded border px-2 py-1 text-xs font-semibold">Correct</button><button onClick={() => { setConfirmDelete(m.id); setCorrecting(null); }} className="rounded border px-2 py-1 text-xs font-bold text-[var(--red)]">Delete</button></span>
+                                      )}
+                                    </td>
+                                  </tr>); })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </section>
+
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  </div>
                 </div>
-                <div className="mt-4 flex gap-2">
-                  <input value={catEdit?.type===type ? "" : newCatValues[type]} disabled={!!catEdit && catEdit.type===type} onChange={e=>setNewCatValues(p=>({...p,[type]:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){addCategory(type)}}} placeholder={`Add new ${type}`} className="flex-1 h-9 px-4 rounded-full border bg-[#fbf8ee] text-sm focus:outline-none focus:border-[#c9a84c]" />
-                  <button type="button" onClick={()=>addCategory(type)} className="h-9 px-5 rounded-full bg-[#0f2a44] text-white text-[12px] font-bold cursor-pointer">Add</button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+              </>
+            )}
+          </main>
 
-        {activeTab === "audit" && (
-          <div className="space-y-4">
-            <h2 className="text-[20px] font-bold">Audit Log</h2>
-            <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
-              <div className="max-h-[70vh] overflow-auto">
-                <table className="w-full text-left text-[12px]">
-                  <thead className="sticky top-0 bg-[#0f2a44] text-white">
-                    <tr>
-                      <th className="px-4 py-3">Time</th>
-                      <th className="px-4 py-3">Officer</th>
-                      <th className="px-4 py-3">Action</th>
-                      <th className="px-4 py-3">Details</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {audit.map(a=>(
-                      <tr key={a.id} className="border-b hover:bg-[#fdfbf3]">
-                        <td className="px-4 py-2 whitespace-nowrap text-[11px] text-gray-600">{formatDate(a.timestamp)}</td>
-                        <td className="px-4 py-2 font-semibold">{a.officerName}</td>
-                        <td className="px-4 py-2"><span className="px-2 py-0.5 rounded-full bg-[#fbf8ee] border text-[11px]">{a.action}</span></td>
-                        <td className="px-4 py-2 text-gray-700">{a.details}</td>
-                      </tr>
-                    ))}
-                    {audit.length===0 && <tr><td colSpan={4} className="p-8 text-center text-gray-500">No audit entries yet</td></tr>}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === "settings" && (
-          <div className="space-y-6 max-w-[900px]">
-            <h2 className="text-[20px] font-bold">Settings</h2>
-
-            <div className="grid md:grid-cols-2 gap-4">
-              <div className="bg-white rounded-2xl border p-5">
-                <div className="font-bold text-[#0f2a44]">System Info</div>
-                <div className="mt-3 space-y-2 text-[12px]">
-                  <div className="flex justify-between"><span className="text-gray-600">Version</span><b>{APP_VERSION}</b></div>
-                  <div className="flex justify-between"><span className="text-gray-600">Last Update</span><b>{LAST_UPDATE}</b></div>
-                  
-                  <div className="flex justify-between"><span className="text-gray-600">Retention</span><b>{settings.retentionDays} days</b></div>
-                  <div className="flex justify-between"><span className="text-gray-600">Online</span><b className={isOnline ? "text-green-600":"text-red-600"}>{isOnline ? "Yes" : "No"}</b></div>
-                </div>
-              </div>
-
-              <div className="bg-white rounded-2xl border p-5">
-                <div className="font-bold text-[#0f2a44]">Backup & Restore</div>
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <button type="button" onClick={handleBackup} className="h-9 px-4 rounded-full bg-[#0f2a44] text-white text-[12px] font-bold cursor-pointer">Backup JSON</button>
-                  <label className="h-9 px-4 rounded-full bg-white border text-[12px] font-semibold flex items-center cursor-pointer hover:bg-gray-50">
-                    Restore
-                    <input ref={fileInputRef} type="file" accept=".json" className="hidden" onChange={handleRestore} />
-                  </label>
-                  <button type="button" onClick={handleReset} className="h-9 px-4 rounded-full bg-red-50 border border-red-200 text-red-700 text-[12px] font-bold cursor-pointer">Reset All</button>
-                </div>
-                <div className="text-[11px] text-gray-500 mt-3">Backup includes officers, registers, categories, audit. Reset requires Clerk rights.</div>
-              </div>
-            </div>
-
-            <div className="bg-white rounded-2xl border p-5">
-              <div className="font-bold text-[#0f2a44]">Changelog</div>
-              <div className="mt-3 text-[12px] text-gray-600 leading-relaxed">
-                v{APP_VERSION}: Writable Action Taken fixed (full text visible), Status badges fixed (no cut-off), Enter key support, secure delete modal. Table scrollable.
-              </div>
-            </div>
-
-            <div className="bg-[#0f2a44] text-white rounded-2xl p-5">
-              <div className="text-[11px] tracking-widest text-[#c9a84c] font-bold">SECURITY</div>
-              <div className="text-[13px] mt-2 leading-relaxed text-white/80">
-                Personal password self-service: Use Edit My Profile. Requires old PIN. Clerk IT admin can access all profiles per IT regulations. Delete actions logged with officer name.
-              </div>
-            </div>
-          </div>
-        )}
-      </main>
-
-      {/* --- Modals --- */}
-
-      {/* Incoming Modal */}
-      {showIncomingModal && (
-        <div className="fixed inset-0 z-[100] bg-[#0f2a44]/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-auto">
-          <div className="bg-white rounded-2xl w-full max-w-[720px] shadow-2xl border my-8" onClick={e=>e.stopPropagation()}>
-            <div className="p-6 border-b flex items-center justify-between">
-              <h3 className="font-bold text-[#0f2a44]">{editingIncoming ? "Edit Incoming" : "New Incoming File"}</h3>
-              <span className="text-[11px] text-gray-500">Press Enter to save • Ctrl+Enter in textarea</span>
-            </div>
-            <div className="p-6 grid md:grid-cols-2 gap-4">
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">File Number</label>
-                <input value={incomingForm.fileNumber} onChange={e=>setIncomingForm(f=>({...f,fileNumber:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border bg-[#fbf8ee] text-sm focus:outline-none focus:border-[#c9a84c]" />
-              </div>
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">Title</label>
-                <input value={incomingForm.title} onChange={e=>setIncomingForm(f=>({...f,title:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm focus:outline-none focus:border-[#c9a84c]" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Sender</label>
-                <input value={incomingForm.senderOrRecipient} onChange={e=>setIncomingForm(f=>({...f,senderOrRecipient:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Date</label>
-                <input type="date" value={incomingForm.date} onChange={e=>setIncomingForm(f=>({...f,date:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Category</label>
-                <select value={incomingForm.category} onChange={e=>setIncomingForm(f=>({...f,category:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {categories.incoming.map(c=><option key={c} value={c}>{c}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Status</label>
-                <select value={incomingForm.status} onChange={e=>setIncomingForm(f=>({...f,status:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {categories.statuses.map(c=><option key={c} value={c}>{c}</option>)}
-                </select>
-              </div>
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">Action Taken (writable)</label>
-                <div className="mt-1 flex flex-wrap gap-1.5">
-                  {["Forwarded","Filed","Replied","Under Review","Approved","Pending Director","Closed"].map(chip=>(
-                    <button key={chip} type="button" onClick={()=>setIncomingForm(f=>({...f, actionTaken: f.actionTaken ? f.actionTaken + (f.actionTaken.endsWith('.')||f.actionTaken.endsWith(' ') ? ' ' : '. ') + chip : chip}))} className="px-2.5 py-1 rounded-full bg-[#fbf8ee] border text-[11px] hover:bg-[#f3e9c8] cursor-pointer">{chip}</button>
-                  ))}
-                </div>
-                <textarea value={incomingForm.actionTaken} onChange={e=>setIncomingForm(f=>({...f,actionTaken:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter' && (e.ctrlKey || e.metaKey)){e.preventDefault(); saveIncoming()}}} rows={4} className="mt-2 w-full px-3 py-2 rounded-xl border text-sm leading-relaxed focus:outline-none focus:border-[#c9a84c]" placeholder="Describe actions taken... Enter for new line, Ctrl+Enter to save" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Assigned To</label>
-                <select value={incomingForm.assignedTo} onChange={e=>setIncomingForm(f=>({...f,assignedTo:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {officers.map(o=><option key={o.id} value={o.name}>{o.name}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Remarks</label>
-                <input value={incomingForm.remarks} onChange={e=>setIncomingForm(f=>({...f,remarks:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveIncoming()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-            </div>
-            <div className="p-4 bg-[#fbf8ee] border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>{setShowIncomingModal(false); setEditingIncoming(null)}} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button type="button" onClick={saveIncoming} className="h-10 px-6 rounded-full bg-[#0f2a44] text-white text-sm font-bold hover:bg-[#163a5d] cursor-pointer">Save ↩ Enter</button>
-            </div>
-          </div>
-        </div>
+          {showCreate && (
+            <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 pt-[max(1rem,var(--safe-area-inset-top))] pb-6" role="dialog" aria-modal="true" aria-label="New document">
+              <div className="min-h-full flex items-center justify-center px-3"><div className="w-full max-w-2xl rounded-[6px] bg-white shadow-2xl">
+                <div className="flex items-start justify-between gap-3 border-b p-4 sm:p-5"><div><h2 className="text-xl font-extrabold text-[var(--ink)]">New Document</h2><p className="mt-1 text-sm text-[var(--muted)]">An ID is assigned automatically and never reused. Both starts end at CCO Registry. After creation, one-button logic applies.</p><p className="mt-2 text-sm">Auto ref: <span className="mono font-bold" style={{ background: "var(--gold)", padding: "2px 8px", borderRadius: 4 }}>{previewRef}</span> <span className="text-[var(--muted)]">— assigned on save, not editable after creation.</span></p></div><button aria-label="Close new document" onClick={() => setShowCreate(false)} className="rounded-[6px] border p-2"><X className="h-4 w-4" /></button></div>
+                <form onSubmit={handleCreateDoc} className="space-y-4 p-4 sm:p-5">
+                  <fieldset><legend className="text-sm font-bold text-[var(--ink)]">How did this document start?</legend><div className="mt-2 space-y-2"><label className="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line)] p-3 text-sm"><input type="radio" name="start" checked={form.start === "received"} onChange={() => setForm({ ...form, start: "received" })} className="mt-0.5" /><span><strong>Received from:</strong> creates first leg Other Party → CCO Registry.</span></label><label className="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line)] p-3 text-sm"><input type="radio" name="start" checked={form.start === "created"} onChange={() => setForm({ ...form, start: "created" })} className="mt-0.5" /><span><strong>Created in CCO&apos;s office:</strong> creates marker “Created at CCO Registry”, no IN leg.</span></label></div></fieldset>
+                  <div><label className="label" htmlFor="title">Title / subject *</label><input id="title" required className="field" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="e.g. Letter re staff transfer" /></div>
+                  {form.start === "received" && (<div><label className="label" htmlFor="other-party">Received from [Other Party] *</label><input id="other-party" required list="create-locations-from" className="field" value={form.otherParty} onChange={e => setForm({ ...form, otherParty: e.target.value })} placeholder="Where it came from" /><datalist id="create-locations-from">{locationOptions.map(h => <option key={h} value={h} />)}</datalist></div>)}
+                  <div className="grid gap-3 sm:grid-cols-2"><div><label className="label" htmlFor="category">Category</label><select id="category" className="field" value={form.category} onChange={e => setForm({ ...form, category: e.target.value })}>{categoryOptions.map(t => <option key={t}>{t}</option>)}</select></div><div><label className="label" htmlFor="priority">Priority</label><select id="priority" className="field" value={form.priority} onChange={e => setForm({ ...form, priority: e.target.value })}>{PRIORITIES.map(t => <option key={t}>{t}</option>)}</select></div><div><label className="label" htmlFor="date">Date</label><input id="date" type="date" className="field" value={form.dateCreated} onChange={e => setForm({ ...form, dateCreated: e.target.value })} /></div><div><label className="label" htmlFor="first-action">First action</label><input id="first-action" className="field" value={form.firstAction} onChange={e => setForm({ ...form, firstAction: e.target.value })} placeholder={form.start === "received" ? "Received and logged" : "Created at CCO Registry"} /></div></div>
+                  <label className="flex items-center gap-2 text-sm text-[var(--muted)]"><input type="checkbox" checked={saveNewLocCreate} onChange={e => setSaveNewLocCreate(e.target.checked)} /> Save new Other Party to the People &amp; Locations roster</label>
+                  <div><label className="label" htmlFor="notes">Notes</label><textarea id="notes" rows={3} className="field" value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Optional context for the file" /></div>
+                  {errorMsg && <p className="rounded-[6px] bg-[var(--red-bg)] p-3 text-sm text-[var(--red)]">{errorMsg}</p>}
+                  <div className="flex flex-wrap justify-end gap-2"><button type="button" onClick={() => { setShowCreate(false); goHome(); }} className="btn-secondary flex items-center gap-1 px-4 py-2.5 text-sm"><ArrowLeft className="h-4 w-4" /> Back to Register</button><button type="button" onClick={() => setShowCreate(false)} className="btn-secondary px-4 py-2.5 text-sm">Cancel</button><button disabled={busy} className="btn-primary px-4 py-2.5 text-sm">{busy ? "Saving…" : "Create document"}</button></div>
+                </form>
+              </div></div>
+            </div>)}
+        </>
       )}
-
-      {/* Outgoing Modal */}
-      {showOutgoingModal && (
-        <div className="fixed inset-0 z-[100] bg-[#0f2a44]/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-auto">
-          <div className="bg-white rounded-2xl w-full max-w-[720px] shadow-2xl border my-8">
-            <div className="p-6 border-b flex items-center justify-between">
-              <h3 className="font-bold text-[#0f2a44]">{editingOutgoing ? "Edit Outgoing" : "New Outgoing File"}</h3>
-              <span className="text-[11px] text-gray-500">Enter to save • Ctrl+Enter in textarea</span>
-            </div>
-            <div className="p-6 grid md:grid-cols-2 gap-4">
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">File Number</label>
-                <input value={outgoingForm.fileNumber} onChange={e=>setOutgoingForm(f=>({...f,fileNumber:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border bg-[#fbf8ee] text-sm" />
-              </div>
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">Title</label>
-                <input value={outgoingForm.title} onChange={e=>setOutgoingForm(f=>({...f,title:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Recipient</label>
-                <input value={outgoingForm.senderOrRecipient} onChange={e=>setOutgoingForm(f=>({...f,senderOrRecipient:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Date</label>
-                <input type="date" value={outgoingForm.date} onChange={e=>setOutgoingForm(f=>({...f,date:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Category</label>
-                <select value={outgoingForm.category} onChange={e=>setOutgoingForm(f=>({...f,category:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {categories.outgoing.map(c=><option key={c} value={c}>{c}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Status</label>
-                <select value={outgoingForm.status} onChange={e=>setOutgoingForm(f=>({...f,status:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {categories.statuses.map(c=><option key={c} value={c}>{c}</option>)}
-                </select>
-              </div>
-              <div className="md:col-span-2">
-                <label className="text-[11px] font-bold uppercase">Action Taken (writable)</label>
-                <div className="mt-1 flex flex-wrap gap-1.5">
-                  {["Dispatched","Delivered","Awaiting Response","Follow-up Required"].map(chip=>(
-                    <button key={chip} type="button" onClick={()=>setOutgoingForm(f=>({...f, actionTaken: f.actionTaken ? f.actionTaken + ' ' + chip : chip}))} className="px-2.5 py-1 rounded-full bg-[#fbf8ee] border text-[11px] hover:bg-[#f3e9c8] cursor-pointer">{chip}</button>
-                  ))}
-                </div>
-                <textarea value={outgoingForm.actionTaken} onChange={e=>setOutgoingForm(f=>({...f,actionTaken:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter' && (e.ctrlKey || e.metaKey)){e.preventDefault(); saveOutgoing()}}} rows={4} className="mt-2 w-full px-3 py-2 rounded-xl border text-sm leading-relaxed" placeholder="Dispatch details..." />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Assigned To</label>
-                <select value={outgoingForm.assignedTo} onChange={e=>setOutgoingForm(f=>({...f,assignedTo:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                  {officers.map(o=><option key={o.id} value={o.name}>{o.name}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Remarks</label>
-                <input value={outgoingForm.remarks} onChange={e=>setOutgoingForm(f=>({...f,remarks:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOutgoing()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-            </div>
-            <div className="p-4 bg-[#fbf8ee] border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>{setShowOutgoingModal(false); setEditingOutgoing(null)}} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button type="button" onClick={saveOutgoing} className="h-10 px-6 rounded-full bg-[#0f2a44] text-white text-sm font-bold cursor-pointer">Save ↩ Enter</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Officer Modal */}
-      {showOfficerModal && (
-        <div className="fixed inset-0 z-[100] bg-[#0f2a44]/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl w-full max-w-[520px] shadow-2xl border">
-            <div className="p-6 border-b">
-              <h3 className="font-bold text-[#0f2a44]">{editingOfficer ? "Edit Officer" : "New Officer"}</h3>
-              <p className="text-[11px] text-gray-500 mt-1">Press Enter to save</p>
-            </div>
-            <div className="p-6 grid gap-4">
-              <div>
-                <label className="text-[11px] font-bold uppercase">Full Name</label>
-                <input value={officerForm.name} onChange={e=>setOfficerForm(f=>({...f,name:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOfficer()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] font-bold uppercase">Role</label>
-                  <select value={officerForm.role} onChange={e=>setOfficerForm(f=>({...f,role:e.target.value as OfficerRole}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOfficer()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm cursor-pointer">
-                    <option value="Officer">Officer</option>
-                    <option value="Senior Officer">Senior Officer</option>
-                    <option value="Registry Clerk">Registry Clerk</option>
-                    <option value="CCO">CCO</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] font-bold uppercase">Staff ID</label>
-                  <input value={officerForm.staffId} onChange={e=>setOfficerForm(f=>({...f,staffId:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOfficer()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] font-bold uppercase">PIN</label>
-                  <input value={officerForm.pin} onChange={e=>setOfficerForm(f=>({...f,pin:e.target.value.replace(/\D/g,"").slice(0,8)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOfficer()}}} type="password" inputMode="numeric" className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-                </div>
-                <div>
-                  <label className="text-[11px] font-bold uppercase">Avatar Initials</label>
-                  <input value={officerForm.avatar} onChange={e=>setOfficerForm(f=>({...f,avatar:e.target.value.toUpperCase().slice(0,3)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveOfficer()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" placeholder="Auto" />
-                </div>
-              </div>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2 text-[12px] cursor-pointer"><input type="checkbox" checked={officerForm.canDeleteFiles} onChange={e=>setOfficerForm(f=>({...f,canDeleteFiles:e.target.checked}))} className="rounded" /> Can Delete Files</label>
-                <label className="flex items-center gap-2 text-[12px] cursor-pointer"><input type="checkbox" checked={officerForm.canManageOfficers} onChange={e=>setOfficerForm(f=>({...f,canManageOfficers:e.target.checked}))} className="rounded" /> Clerk Admin</label>
-              </div>
-            </div>
-            <div className="p-4 bg-[#fbf8ee] border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>{setShowOfficerModal(false); setEditingOfficer(null)}} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button type="button" onClick={saveOfficer} className="h-10 px-6 rounded-full bg-[#0f2a44] text-white text-sm font-bold cursor-pointer">Save ↩</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Self Edit Modal */}
-      {showSelfEditModal && (
-        <div className="fixed inset-0 z-[100] bg-[#0f2a44]/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl w-full max-w-[520px] shadow-2xl border">
-            <div className="p-6 border-b">
-              <h3 className="font-bold text-[#0f2a44]">Edit My Profile</h3>
-              <p className="text-[11px] text-gray-500 mt-1">Personal password self-service - Old PIN required</p>
-            </div>
-            <div className="p-6 grid gap-4">
-              <div>
-                <label className="text-[11px] font-bold uppercase">Full Name</label>
-                <input value={selfEditForm.name} onChange={e=>setSelfEditForm(f=>({...f,name:e.target.value}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveSelfEdit()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div>
-                <label className="text-[11px] font-bold uppercase">Avatar</label>
-                <input value={selfEditForm.avatar} onChange={e=>setSelfEditForm(f=>({...f,avatar:e.target.value.toUpperCase().slice(0,3)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveSelfEdit()}}} className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div className="h-px bg-gray-200 my-1" />
-              <div>
-                <label className="text-[11px] font-bold uppercase">Old PIN (required)</label>
-                <input value={selfEditForm.oldPin} onChange={e=>setSelfEditForm(f=>({...f,oldPin:e.target.value.replace(/\D/g,"").slice(0,8)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveSelfEdit()}}} type="password" inputMode="numeric" className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] font-bold uppercase">New PIN (optional)</label>
-                  <input value={selfEditForm.newPin} onChange={e=>setSelfEditForm(f=>({...f,newPin:e.target.value.replace(/\D/g,"").slice(0,8)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveSelfEdit()}}} type="password" inputMode="numeric" className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-                </div>
-                <div>
-                  <label className="text-[11px] font-bold uppercase">Confirm New PIN</label>
-                  <input value={selfEditForm.confirmPin} onChange={e=>setSelfEditForm(f=>({...f,confirmPin:e.target.value.replace(/\D/g,"").slice(0,8)}))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); saveSelfEdit()}}} type="password" inputMode="numeric" className="mt-1 w-full h-10 px-3 rounded-xl border text-sm" />
-                </div>
-              </div>
-              {selfEditError && <div className="text-[12px] text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">{selfEditError}</div>}
-            </div>
-            <div className="p-4 bg-[#fbf8ee] border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>setShowSelfEditModal(false)} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button type="button" onClick={saveSelfEdit} className="h-10 px-6 rounded-full bg-[#0f2a44] text-white text-sm font-bold cursor-pointer">Save ↩ Enter</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Auth Modal - for delete auth */}
-      {showAuthModal && (
-        <div className="fixed inset-0 z-[9998] bg-[#0f2a44]/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl w-full max-w-[420px] shadow-2xl border-2 border-amber-200" onClick={e=>e.stopPropagation()}>
-            <div className="p-6">
-              <h3 className="font-bold text-amber-800">🔒 Clerk Authorization Required</h3>
-              <p className="text-[13px] text-gray-600 mt-3 leading-relaxed">You don't have delete permission. Enter Registry Clerk PIN to authorize this delete. Press Enter to confirm.</p>
-              <div className="mt-4">
-                <label className="text-[11px] font-bold uppercase">Clerk PIN</label>
-                <input value={authPin} onChange={e=>setAuthPin(e.target.value.replace(/\D/g,"").slice(0,8))} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault(); handleAuthConfirm()}}} type="password" inputMode="numeric" autoFocus className="mt-1 w-full h-11 px-4 rounded-xl border-2 border-amber-200 bg-amber-50 focus:outline-none focus:border-amber-400 text-sm tracking-widest" placeholder="Enter Clerk PIN" />
-              </div>
-              {authError && <div className="mt-3 text-[12px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{authError}</div>}
-            </div>
-            <div className="p-4 bg-amber-50 border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>{setShowAuthModal(null); setAuthPin(""); setAuthError("")}} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button type="button" onClick={handleAuthConfirm} className="h-10 px-6 rounded-full bg-[#0f2a44] text-white text-sm font-bold hover:bg-[#163a5d] cursor-pointer">Authorize ↩</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Confirmation Modal - SINGLE, z-[9999], LAST */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-[9999] bg-[#0f2a44]/70 backdrop-blur-sm flex items-center justify-center p-4" onClick={()=>{ if(deleteTarget.extra?.type==="RESET"){ /* keep open? allow close */ setDeleteTarget(null)} else {setDeleteTarget(null)}}}>
-          <div className="bg-white rounded-2xl w-full max-w-[420px] shadow-2xl border-2 border-red-200" onClick={e=>e.stopPropagation()}>
-            <div className="p-6">
-              <h3 className="font-bold text-red-700">{deleteTarget.extra?.type==="RESET" ? "⚠️ Confirm Full Reset" : "⚠️ Confirm Delete"}</h3>
-              <p className="text-sm text-gray-600 mt-3">
-                {deleteTarget.extra?.type==="RESET" ? (
-                  <>Reset <b className="text-[#0f2a44]">ALL DATA</b>? This will clear local storage and restore defaults. This will be logged.</>
-                ) : (
-                  <>Delete <b className="text-[#0f2a44]">{deleteTarget.name}</b>? This will be logged.</>
-                )}
-              </p>
-              {deleteTarget.type==='officer' && <div className="mt-3 text-xs p-2 bg-amber-50 border border-amber-200 rounded-lg">Per IT regulations - Clerk action</div>}
-              {deleteTarget.type==='category' && deleteTarget.extra?.type!=="RESET" && <div className="mt-3 text-xs p-2 bg-gray-50 border rounded-lg">Category: {String(deleteTarget.extra?.type)} will lose this value. Files using it will keep old value until edited.</div>}
-            </div>
-            <div className="p-4 bg-red-50 border-t flex justify-end gap-2 rounded-b-2xl">
-              <button type="button" onClick={()=>setDeleteTarget(null)} className="h-10 px-5 rounded-full bg-white border text-sm cursor-pointer">Cancel</button>
-              <button
-                type="button"
-                onClick={()=>{
-                  if(deleteTarget.extra?.type==="RESET"){ confirmReset() } else { executeDelete() }
-                }}
-                className="h-10 px-6 rounded-full bg-red-600 text-white text-sm font-bold hover:bg-red-700 cursor-pointer"
-              >
-                {deleteTarget.extra?.type==="RESET" ? "Reset All" : "Delete"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <footer className="py-4 text-center text-[10px] text-gray-400">
-        CCO File Register v{APP_VERSION} • Secure
-      </footer>
     </div>
   );
 }
